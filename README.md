@@ -78,3 +78,10 @@ endpoint_url = https://data.source.coop
 ```
 
 Select the profile with `AWS_PROFILE=<name>` or per bucket with `--profile` (derived data) and `--pdf_profile` (PDF archive).
+
+The CSV and TSV tables from the same archive are exported to
+[govscape/eota-tabular-archive](https://source.coop/govscape/eota-tabular-archive), in the
+same layout as the PDF archive. Unlike the scripts above, its pipeline writes straight
+to the product's S3 bucket from an EC2 instance in us-west-2, so uploads cost no
+egress; [scripts/data_prep/tabular_archive.md](scripts/data_prep/tabular_archive.md)
+describes how it is built and how to run it.
