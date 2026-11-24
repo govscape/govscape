@@ -246,3 +246,20 @@ def test_pdf_pages_non_blacklisted_unaffected(server_fixture_with_blacklist):
 
     assert isinstance(result, dict)
     assert "images" in result
+
+
+def test_hybrid_weights_search(server_fixture):
+    weights = {"textual": 0.33, "visual": 0.33, "keyword": 0.34}
+    response = server_fixture.search(
+        Query("test query", search_type="hybrid_weights", weights=weights)
+    )
+    assert len(response.results) == server_fixture.config.k
+
+    # All the weight on one index ranks the results as that index does.
+    keyword_only = server_fixture.search(
+        Query("test query", search_type="hybrid_weights", weights={"keyword": 1})
+    )
+    keyword = server_fixture.search(Query("test query", search_type="keyword"))
+    assert [r["pdf"] for r in keyword_only.results] == [
+        r["pdf"] for r in keyword.results
+    ]
