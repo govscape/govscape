@@ -8,6 +8,7 @@ export const searchStore = writable({
   filters: {},
   currentSearchMode: 'textual',
   showFilters: false,
+  exportEnabled: false,
   loading: false,
   error: null,
   page: 1,
@@ -49,7 +50,6 @@ export const searchActions = {
       results: [],
       error: null,
       page: 1,
-      pageSize: 20,
       hasMore: false,
       totalCount: null,
       totalPages: null,
@@ -70,6 +70,20 @@ export const searchActions = {
     searchStore.update(store => ({
       ...store,
       showFilters: !store.showFilters
+    }));
+  },
+
+  toggleExportEnabled: () => {
+    searchStore.update(store => ({
+      ...store,
+      exportEnabled: !store.exportEnabled,
+    }));
+  },
+
+  setPageSize: (pageSize) => {
+    searchStore.update(store => ({
+      ...store,
+      pageSize
     }));
   },
 
@@ -95,6 +109,7 @@ export const searchActions = {
       page: 1,
       pageSize: 20,
       hasMore: false,
+      exportEnabled: false,
       totalCount: null,
       totalPages: null,
     });
