@@ -13,7 +13,7 @@ from ..text_embedding_models import (
     ST_TextEmbeddingModel,
 )
 from ..utils import read_txt_file
-from .processing_stage import ProcessingStage
+from .processing_stage import Batch, ProcessingStage
 
 
 def _collect_texts_and_paths(data_model: DataModel):
@@ -55,22 +55,20 @@ def build_text_model(model_type):
 
 
 class TextEmbeddingStage(ProcessingStage):
-    def __init__(
-        self, data_model: DataModel, model_type: str | None = None, model=None
-    ):
+    name = "text embedding"
+
+    def __init__(self, model_type: str | None = None, model=None):
         """Pass model to reuse an already loaded model instead of model_type."""
-        self.data_model = data_model
         self.model = model if model is not None else build_text_model(model_type)
 
-    def validate(self) -> None:
-        if not os.path.isdir(self.data_model.txt_directory):
-            raise ValueError(
-                f"Text input directory does not exist: {self.data_model.txt_directory}"
-            )
-
-    def run(self):
-        sentences, embed_file_paths = _collect_texts_and_paths(self.data_model)
+    def process(self, batch: Batch) -> Batch:
+        if not os.path.isdir(batch.data_model.txt_directory):
+            return batch  # No extracted pages.
+        sentences, embed_file_paths = _collect_texts_and_paths(batch.data_model)
+        if not sentences:
+            return batch
         embeddings = self.model.encode_text_batch(sentences)
         logging.info(f"Text embeddings computed. Shape: {embeddings.shape}")
         for embedding, output_path in zip(embeddings, embed_file_paths, strict=False):
             np.save(output_path, embedding)
+        return batch

@@ -1,119 +1,92 @@
-import functools
-import logging
-import os
-import time
-from concurrent.futures import ThreadPoolExecutor
+import queue
+import threading
+from collections.abc import Iterable, Iterator
 
-from .config import DataModel
-from .processing import (
-    OCRProcessingStage,
-    PageImageEmbeddingStage,
-    PDFExtractionStage,
-    TextEmbeddingStage,
-)
-from .processing.page_image_embedding_stage import build_visual_model
 from .processing.processing_stage import ProcessingStage
-from .processing.text_embedding_stage import build_text_model
+
+_DONE = object()
 
 
 class PDFProcessingPipeline:
-    def __init__(
-        self,
-        data_dir: str,
-        text_model_type: str,
-        visual_model_type: str,
-        ocr_type: str | None = None,
-        **ocr_kwargs,
-    ):
-        self.data_model = DataModel(data_dir)
-        self.cpu_count = os.cpu_count() or 1
-        self.text_model_type = text_model_type
-        self.visual_model_type = visual_model_type
-        self.ocr_type = ocr_type
-        self.ocr_kwargs = ocr_kwargs
+    """Passes batches through stages in order, each stage in its own thread, so
+    stage i works on batch k while stage i + 1 works on batch k - 1.
 
-    # The models are loaded once and reused for every batch.
-    @functools.cached_property
-    def _text_model(self):
-        return build_text_model(self.text_model_type)
+    Batches are produced by iterating `batches` in its own thread too, and at most
+    `depth` batches wait between neighbouring stages. Each stage gets its batches
+    in order. The first exception stops every stage and is re-raised by run().
+    """
 
-    @functools.cached_property
-    def _visual_model(self):
-        return build_visual_model(self.visual_model_type)
+    def __init__(self, stages: list[ProcessingStage], depth: int = 1):
+        self.stages = stages
+        self.depth = depth
 
-    @staticmethod
-    def _run(stage: ProcessingStage, name: str) -> float:
-        """Run stage, logging and returning the seconds it took."""
-        start = time.time()
-        stage.validate()
-        stage.run()
-        elapsed = time.time() - start
-        logging.info(f"{name} time: {elapsed}")
-        return elapsed
+    @property
+    def times(self) -> dict[str, float]:
+        """Seconds each stage has spent processing, by stage name."""
+        return {stage.name: stage.seconds for stage in self.stages}
 
-    def extract(self, pdf_files: list[str], data_model: DataModel) -> float:
-        """Extract page text, images and metadata from pdf_files into data_model.
-        With an ocr_type, also render the pages that need OCR, for ocr(). Returns
-        seconds taken."""
-        stage = PDFExtractionStage(
-            data_model, pdf_files, self.cpu_count, render_ocr_pages=bool(self.ocr_type)
-        )
-        return self._run(stage, "pdf -> txt, img, metadata")
+    def run(self, batches: Iterable) -> None:
+        queues: list[queue.Queue] = [
+            queue.Queue(maxsize=self.depth) for _ in self.stages
+        ]
+        stop = threading.Event()
+        errors: list[BaseException] = []
 
-    def ocr(self, data_model: DataModel) -> float:
-        """OCR the pages extract() rendered for it, if this pipeline has an
-        ocr_type. Returns seconds taken."""
-        if not self.ocr_type:
-            return 0.0
-        stage = OCRProcessingStage(data_model, self.ocr_type, **self.ocr_kwargs)
-        return self._run(stage, f"ocr ({self.ocr_type})")
+        # put() and get() give up once another thread has failed, so no thread
+        # waits forever on a neighbour that has stopped.
+        def put(q: queue.Queue, item) -> bool:
+            while not stop.is_set():
+                try:
+                    q.put(item, timeout=0.5)
+                    return True
+                except queue.Full:
+                    pass
+            return False
 
-    def embed(
-        self, data_model: DataModel, do_text_embedding: bool, do_img_embedding: bool
-    ) -> tuple[float, float]:
-        """Embed the extracted pages in data_model. Returns (text, image) seconds."""
+        def get(q: queue.Queue):
+            while not stop.is_set():
+                try:
+                    return q.get(timeout=0.5)
+                except queue.Empty:
+                    pass
+            return _DONE
 
-        def text() -> float:
-            if not do_text_embedding:
-                return 0.0
-            stage = TextEmbeddingStage(data_model, model=self._text_model)
-            return self._run(stage, "txt -> embed")
+        def fail(error: BaseException) -> None:
+            errors.append(error)
+            stop.set()
 
-        def images() -> float:
-            if not do_img_embedding:
-                return 0.0
-            stage = PageImageEmbeddingStage(
-                data_model, cpu_count=self.cpu_count, model=self._visual_model
-            )
-            return self._run(stage, "img per page -> embed")
+        def produce() -> None:
+            try:
+                for batch in batches:
+                    if not put(queues[0], batch):
+                        return
+                put(queues[0], _DONE)
+            except BaseException as error:
+                fail(error)
 
-        if do_text_embedding and do_img_embedding and self._text_model.SERVED_REMOTELY:
-            # The image model can use the GPU while the text model's server works.
-            with ThreadPoolExecutor(max_workers=1) as executor:
-                text_time = executor.submit(text)
-                image_time = images()
-            return text_time.result(), image_time
-        return text(), images()
+        def inputs(i: int) -> Iterator:
+            while (batch := get(queues[i])) is not _DONE:
+                yield batch
 
-    def process_pdfs(
-        self,
-        pdf_files: list[str],
-        do_text_embedding: bool,
-        do_img_embedding: bool,
-        do_metadata_collection: bool,
-    ):
-        """Extract, OCR (with an ocr_type) and embed pdf_files into this pipeline's
-        data directory."""
-        extract_time = ocr_time = 0.0
-        if (
-            do_text_embedding
-            or do_img_embedding
-            or do_metadata_collection
-            or self.ocr_type
-        ):
-            extract_time = self.extract(pdf_files, self.data_model)
-            ocr_time = self.ocr(self.data_model)
-        text_embed_time, img_embed_time = self.embed(
-            self.data_model, do_text_embedding, do_img_embedding
-        )
-        return extract_time, ocr_time, text_embed_time, img_embed_time
+        def work(i: int) -> None:
+            is_last = i + 1 == len(self.stages)
+            try:
+                for result in self.stages[i].process_stream(inputs(i)):
+                    if not is_last and not put(queues[i + 1], result):
+                        return
+                if not is_last:
+                    put(queues[i + 1], _DONE)
+            except BaseException as error:
+                fail(error)
+
+        threads = [threading.Thread(target=produce, name="pipeline-source")]
+        threads += [
+            threading.Thread(target=work, args=(i,), name=f"pipeline-{stage.name}")
+            for i, stage in enumerate(self.stages)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        if errors:
+            raise errors[0]

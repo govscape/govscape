@@ -31,6 +31,7 @@ import torch
 
 from govscape.config import DataModel
 from govscape.processing.pdf_extraction_stage import PDFExtractionStage
+from govscape.processing.processing_stage import Batch
 from govscape.visual_embedding_models import (
     CLIP_VisualEmbeddingModel,
     SigLIP_VisualEmbeddingModel,
@@ -78,13 +79,8 @@ def prepare_image_paths(
         if not pdf_files:
             raise FileNotFoundError(f"No PDFs found in {pdf_dir}")
         print(f"Extracting page images from {len(pdf_files)} PDFs into {work_dir} ...")
-        stage = PDFExtractionStage(
-            data_model=data_model,
-            pdf_files=pdf_files,
-            cpu_count=os.cpu_count() or 1,
-        )
-        stage.validate()
-        stage.run()
+        stage = PDFExtractionStage(cpu_count=os.cpu_count() or 1)
+        stage.process(Batch(data_model, pdf_files))
 
     paths = sorted(
         os.path.join(root, name)

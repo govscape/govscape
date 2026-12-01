@@ -10,7 +10,7 @@ import pypdfium2
 from PIL import Image
 
 from ..config import DataModel
-from .processing_stage import ProcessingStage
+from .processing_stage import Batch, ProcessingStage
 
 # pdfium renders at 72 dpi (one pixel per PDF point) at scale 1.
 PDF_POINTS_PER_INCH = 72
@@ -152,29 +152,26 @@ class PDFExtractionStage(ProcessingStage):
     longest PDFs first, so the processes finish together.
     """
 
+    name = "extract"
+
     def __init__(
-        self,
-        data_model: DataModel,
-        pdf_files: list[str],
-        cpu_count: int,
-        render_ocr_pages: bool = False,
+        self, cpu_count: int, render_ocr_pages: bool = False, remove_pdfs: bool = False
     ):
-        self.data_model = data_model
-        self.pdf_files = pdf_files
+        """With remove_pdfs, each batch's PDF files are deleted once extracted."""
         self.cpu_count = cpu_count
         self.render_ocr_pages = render_ocr_pages
+        self.remove_pdfs = remove_pdfs
 
-    def validate(self) -> None:
-        missing = [f for f in self.pdf_files if not os.path.isfile(f)]
+    def process(self, batch: Batch) -> Batch:
+        data_model, pdf_files = batch.data_model, batch.pdf_files
+        missing = [f for f in pdf_files if not os.path.isfile(f)]
         if missing:
             raise ValueError(
                 f"{len(missing)} PDF file(s) not found, e.g.: {missing[0]}"
             )
-
-    def run(self):
         tasks: list[tuple[str, int, int]] = []  # Longest PDFs first.
         for pdf_file, num_pages in sorted(
-            ((f, _page_count(f)) for f in self.pdf_files),
+            ((f, _page_count(f)) for f in pdf_files),
             key=lambda pdf: -(pdf[1] or 0),
         ):
             if num_pages is None:  # Unreadable; its task reports the failure.
@@ -189,7 +186,7 @@ class PDFExtractionStage(ProcessingStage):
             results = pool.starmap(
                 _convert_pages,
                 [
-                    (self.data_model, pdf_file, first, end, self.render_ocr_pages)
+                    (data_model, pdf_file, first, end, self.render_ocr_pages)
                     for pdf_file, first, end in tasks
                 ],
                 chunksize=1,
@@ -205,7 +202,10 @@ class PDFExtractionStage(ProcessingStage):
             if not ok
         }
         for pdf_file in failed:
-            _remove_pdf(self.data_model, _pdf_name(pdf_file))
-        parsed = len(self.pdf_files) - len(failed)
-        logging.info(f"PDFs successfully parsed: {parsed} / {len(self.pdf_files)}")
-        return parsed
+            _remove_pdf(data_model, _pdf_name(pdf_file))
+        parsed = len(pdf_files) - len(failed)
+        logging.info(f"PDFs successfully parsed: {parsed} / {len(pdf_files)}")
+        if self.remove_pdfs:
+            for pdf_file in pdf_files:
+                os.remove(pdf_file)
+        return batch

@@ -11,10 +11,9 @@ import numpy as np
 
 from PIL import Image
 
-from ..config import DataModel
 from . import ocr
 from .ocr.base_ocr import BaseOCR
-from .processing_stage import ProcessingStage
+from .processing_stage import Batch, ProcessingStage
 
 _OCR_ENGINES = {
     "easyocr": "EasyOCRImpl",
@@ -54,7 +53,6 @@ class OCRProcessingStage(ProcessingStage):
 
     def __init__(
         self,
-        data_model: DataModel,
         ocr_type: str = "easyocr",
         num_processes: int | None = None,
         pages_per_batch: int | None = None,
@@ -69,8 +67,8 @@ class OCRProcessingStage(ProcessingStage):
         else:
             # A worker holds its batch's renders in memory, a few MB each.
             default_processes, default_pages_per_batch = min(4, cpus), 32
-        self.data_model = data_model
         self.ocr_type = ocr_type
+        self.name = f"ocr ({ocr_type})"
         self.num_processes = num_processes or default_processes
         self.pages_per_batch = pages_per_batch or default_pages_per_batch
         self.engine_kwargs = engine_kwargs
@@ -80,13 +78,11 @@ class OCRProcessingStage(ProcessingStage):
         # parent never loads an OCR model it wouldn't use.
         _ocr_engine_class(ocr_type)
 
-    def validate(self) -> None:
-        pass  # Nothing to check: no renders just means no page needs OCR.
-
-    def run(self):
+    def process(self, batch: Batch) -> Batch:
+        data_model = batch.data_model
         pages: list[_Page] = []
-        if os.path.isdir(self.data_model.ocr_image_directory):
-            for digest_dir in os.scandir(self.data_model.ocr_image_directory):
+        if os.path.isdir(data_model.ocr_image_directory):
+            for digest_dir in os.scandir(data_model.ocr_image_directory):
                 for page_file in os.listdir(digest_dir.path):
                     stem, extension = os.path.splitext(page_file)
                     if extension == ".png":
@@ -95,7 +91,7 @@ class OCRProcessingStage(ProcessingStage):
                         pages.append(_Page(digest_dir.name, page_num, path))
         pages.sort()
         self.logger.info(f"OCR needed for {len(pages)} pages")
-        batches = [
+        page_groups = [
             pages[start : start + self.pages_per_batch]
             for start in range(0, len(pages), self.pages_per_batch)
         ]
@@ -108,24 +104,26 @@ class OCRProcessingStage(ProcessingStage):
             initargs=(self.ocr_type, self.engine_kwargs),
         ) as executor:
             results = executor.map(
-                _process_batch_in_process, [[page.path for page in b] for b in batches]
+                _process_batch_in_process,
+                [[page.path for page in group] for group in page_groups],
             )
-            for batch, texts in zip(batches, results, strict=True):
-                for page, text in zip(batch, texts, strict=True):
+            for group, texts in zip(page_groups, results, strict=True):
+                for page, text in zip(group, texts, strict=True):
                     if text is None:
                         error_count += 1
                         continue
-                    txt_path = self.data_model.txt_page_path(page.digest, page.page_num)
+                    txt_path = data_model.txt_page_path(page.digest, page.page_num)
                     os.makedirs(os.path.dirname(txt_path), exist_ok=True)
                     with open(txt_path, "w", encoding="utf-8") as f:
                         f.write(text)
                     processed_count += 1
-        shutil.rmtree(self.data_model.ocr_image_directory, ignore_errors=True)
+        shutil.rmtree(data_model.ocr_image_directory, ignore_errors=True)
 
         self.logger.info(
             f"OCR processing complete. Processed: {processed_count}, "
             f"Errors: {error_count}",
         )
+        return batch
 
 
 # Per-worker OCR engine, built once by the process pool initializer and reused

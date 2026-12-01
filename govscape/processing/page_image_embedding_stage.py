@@ -4,13 +4,12 @@ from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
-from ..config import DataModel
 from ..visual_embedding_models import (
     CLIP_VisualEmbeddingModel,
     Dummy_VisualEmbeddingModel,
     SigLIP_VisualEmbeddingModel,
 )
-from .processing_stage import ProcessingStage
+from .processing_stage import Batch, ProcessingStage
 
 
 def build_visual_model(model_type):
@@ -24,33 +23,29 @@ def build_visual_model(model_type):
 
 
 class PageImageEmbeddingStage(ProcessingStage):
+    name = "image embedding"
+
     def __init__(
         self,
-        data_model: DataModel,
         model_type: str | None = None,
         cpu_count: int = 1,
         model=None,
     ):
         """Pass model to reuse an already loaded model instead of model_type."""
-        self.data_model = data_model
         self.model = model if model is not None else build_visual_model(model_type)
         self.cpu_count = cpu_count
 
-    def validate(self) -> None:
-        if not os.path.isdir(self.data_model.image_directory):
-            raise ValueError(
-                f"Image input directory does not exist: \
-                            {self.data_model.image_directory}"
-            )
-
-    def run(self):
-        os.makedirs(self.data_model.embedding_img_pg_directory, exist_ok=True)
+    def process(self, batch: Batch) -> Batch:
+        data_model = batch.data_model
+        if not os.path.isdir(data_model.image_directory):
+            return batch  # No extracted pages.
+        os.makedirs(data_model.embedding_img_pg_directory, exist_ok=True)
         img_paths = []
         embedding_paths = []
-        for img_subdir in os.scandir(self.data_model.image_directory):
+        for img_subdir in os.scandir(data_model.image_directory):
             if img_subdir.is_dir():
                 digest = img_subdir.name
-                embed_dir = self.data_model.embedding_img_pg_pdf_directory(digest)
+                embed_dir = data_model.embedding_img_pg_pdf_directory(digest)
                 os.makedirs(embed_dir, exist_ok=True)
                 for img_file in os.listdir(img_subdir.path):
                     img_paths.append(os.path.join(img_subdir.path, img_file))
@@ -58,11 +53,14 @@ class PageImageEmbeddingStage(ProcessingStage):
                         os.path.join(embed_dir, os.path.splitext(img_file)[0] + ".npy")
                     )
 
+        if not img_paths:
+            return batch
         logging.info(f"Embedding {len(img_paths)} images")
         emb = self.model.encode_images(img_paths)
         logging.info(f"Image embeddings computed. Shape: {emb.shape}")
 
         self._save_embeddings_parallel(emb, embedding_paths)
+        return batch
 
     def _save_embeddings_parallel(self, embed, embed_file_paths):
         # Threads rather than processes: saving is I/O, and every spawned process

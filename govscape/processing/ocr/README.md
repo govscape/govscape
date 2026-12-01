@@ -40,6 +40,10 @@ Integrates OCR into the processing pipeline:
 - Saves text to `{txt_directory}/{digest}/{digest}_{pg_no}.txt`
 - Follows the protocol defined in `DATA_MODEL.md`
 
+It is configured once and then OCRs each batch passed to it, e.g. as a stage of
+a `PDFProcessingPipeline`, or directly with
+`stage.process(Batch(data_model))`.
+
 ## Dependencies
 
 OCR engine backends are declared as optional extras in `pyproject.toml`, so you
@@ -65,14 +69,12 @@ is not a Python package:
 
 ### OCRProcessingStage Parameters
 
-- `data_model` (DataModel): Required. Defines the directory structure
 - `ocr_type` (str): Type of OCR engine ('easyocr', 'olmocr', 'ocrmypdf')
 - `**ocr_kwargs`: Engine-specific parameters
 
 ### EasyOCR Options
 ```python
 OCRProcessingStage(
-    data_model=data_model,
     ocr_type="easyocr",
     languages=["en", "fr"],  # Support multiple languages
     gpu=True,  # Use GPU if available
@@ -82,7 +84,6 @@ OCRProcessingStage(
 ### OLMOcr Options
 ```python
 OCRProcessingStage(
-    data_model=data_model,
     ocr_type="olmocr",
     model_name="default",  # Model variant
 )
@@ -91,7 +92,6 @@ OCRProcessingStage(
 ### OcrMyPDF Options
 ```python
 OCRProcessingStage(
-    data_model=data_model,
     ocr_type="ocrmypdf",
     language="eng",  # Tesseract language code
     output_type="txt",  # Output format

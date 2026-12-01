@@ -10,7 +10,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 from govscape.config import DataModel
-from govscape.processing import OCRProcessingStage
+from govscape.processing import Batch, OCRProcessingStage
 from govscape.processing.ocr import (
     EasyOCRImpl,
     OcrMyPDFImpl,
@@ -113,7 +113,7 @@ def test_scanned_pdf_is_extracted_and_ocred(tmp_path):
     _scanned_page().save(pdf_path, format="PDF")
     _convert_single_pdf(data_model, pdf_path, render_ocr_pages=True)
 
-    OCRProcessingStage(data_model, ocr_type="ocrmypdf", num_processes=1).run()
+    OCRProcessingStage(ocr_type="ocrmypdf", num_processes=1).process(Batch(data_model))
 
     with open(data_model.txt_page_path(digest, 0), encoding="utf-8") as f:
         assert "SCANNED REPORT TEXT" in f.read()

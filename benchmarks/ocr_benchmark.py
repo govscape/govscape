@@ -30,6 +30,7 @@ from govscape.config import (
 from govscape.data_loader import S3DataLoader
 from govscape.processing.ocr_processing_stage import OCRProcessingStage
 from govscape.processing.pdf_extraction_stage import PDFExtractionStage
+from govscape.processing.processing_stage import Batch
 
 DEFAULT_BUCKET = PDF_ARCHIVE_BUCKET
 DEFAULT_PREFIX = PDF_ARCHIVE_PDF_DIR
@@ -92,14 +93,8 @@ def download_pdfs(data_root: str, bucket: str, prefix: str, num_pdfs: int) -> li
 
 def extract_images(data_model: DataModel, pdf_files: list[str]) -> int:
     """Extract the pages that need OCR from PDFs and return how many there are."""
-    stage = PDFExtractionStage(
-        data_model=data_model,
-        pdf_files=pdf_files,
-        cpu_count=os.cpu_count() or 1,
-        render_ocr_pages=True,
-    )
-    stage.validate()
-    stage.run()
+    stage = PDFExtractionStage(cpu_count=os.cpu_count() or 1, render_ocr_pages=True)
+    stage.process(Batch(data_model, pdf_files))
     # OCRProcessingStage deletes the renders it reads, so keep a copy that each
     # engine's run starts from (see _restore_ocr_images).
     renders = data_model.ocr_image_directory
@@ -144,15 +139,14 @@ def benchmark_engine(
 ) -> BenchmarkResult:
     kwargs: dict[str, Any] = (engine_kwargs or ENGINE_DEFAULT_KWARGS).get(engine, {})
     try:
-        stage = OCRProcessingStage(data_model=data_model, ocr_type=engine, **kwargs)
-        stage.validate()
+        stage = OCRProcessingStage(ocr_type=engine, **kwargs)
 
         if os.path.isdir(data_model.txt_directory):
             shutil.rmtree(data_model.txt_directory)
         _restore_ocr_images(data_model)
 
         start = time.perf_counter()
-        stage.run()
+        stage.process(Batch(data_model))
         runtime = time.perf_counter() - start
         pages_per_sec = total_pages / runtime if runtime > 0 else float("inf")
         return BenchmarkResult(

@@ -29,6 +29,7 @@ import numpy as np
 from govscape.config import DataModel
 from govscape.processing.ocr import EasyOCRImpl, OcrMyPDFImpl, OLMOcrImpl
 from govscape.processing.pdf_extraction_stage import PDFExtractionStage
+from govscape.processing.processing_stage import Batch
 
 ENGINE_CLASSES = {
     "easyocr": EasyOCRImpl,
@@ -66,13 +67,8 @@ def prepare_images(
         data_model.image_directory
     ):
         print(f"Extracting page images from {len(pdf_files)} PDFs into {work_dir} ...")
-        stage = PDFExtractionStage(
-            data_model=data_model,
-            pdf_files=pdf_files,
-            cpu_count=os.cpu_count() or 1,
-        )
-        stage.validate()
-        stage.run()
+        stage = PDFExtractionStage(cpu_count=os.cpu_count() or 1)
+        stage.process(Batch(data_model, pdf_files))
     else:
         print(f"Reusing cached page images in {work_dir}")
 

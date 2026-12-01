@@ -24,6 +24,7 @@ import numpy as np
 
 from govscape.config import DataModel
 from govscape.processing import (
+    Batch,
     PageImageEmbeddingStage,
     PDFExtractionStage,
     TextEmbeddingStage,
@@ -48,13 +49,11 @@ def processed_data_model(tmp_path_factory) -> tuple[DataModel, list[str]]:
     data_dir = tmp_path_factory.mktemp("pdf_processing_regressions")
     data_model = DataModel(data_dir.as_posix())
 
-    PDFExtractionStage(
-        data_model=data_model, pdf_files=pdf_files, cpu_count=CPU_COUNT
-    ).run()
-    TextEmbeddingStage(data_model=data_model, model_type="Dummy").run()
-    PageImageEmbeddingStage(
-        data_model=data_model, model_type="Dummy", cpu_count=CPU_COUNT
-    ).run()
+    PDFExtractionStage(cpu_count=CPU_COUNT).process(Batch(data_model, pdf_files))
+    TextEmbeddingStage(model_type="Dummy").process(Batch(data_model))
+    PageImageEmbeddingStage(model_type="Dummy", cpu_count=CPU_COUNT).process(
+        Batch(data_model)
+    )
 
     return data_model, pdf_files
 
