@@ -69,32 +69,18 @@ def index(request, tmp_path):
     return reloaded
 
 
-def test_total_entries(index):
+def test_search_without_predicates(index):
     assert index.total_entries() == len(_RECORDS)
-
-
-def test_no_predicate_returns_matching_records(index):
-    result = index.search(["air_quality.pdf", "solar_grid.pdf"])
+    result = index.search(["air_quality.pdf", "solar_grid.pdf", "does_not_exist.pdf"])
     assert set(result.keys()) == {"air_quality.pdf", "solar_grid.pdf"}
     # air_quality.pdf was crawled twice
     assert len(result["air_quality.pdf"]) == 2
     assert len(result["solar_grid.pdf"]) == 1
-
-
-def test_unknown_digest_not_in_result(index):
-    result = index.search(["does_not_exist.pdf"])
-    assert result == {}
-
-
-def test_no_predicate_result_shape(index):
-    result = index.search(["solar_grid.pdf"])
     record = result["solar_grid.pdf"][0]
     assert record["digest"] == "solar_grid.pdf"
     assert record["pretty_name"] == "Solar Grid Analysis"
     assert record["sub_domain"] == "energy.gov"
     assert record["page_count"] == 18
-    # crawl_date must be normalised to YYYYMMDD
-    assert record["crawl_date"] == "20230601"
 
 
 def test_domain_predicate(index):

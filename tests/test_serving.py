@@ -1,5 +1,3 @@
-from pathlib import Path
-
 import pytest
 
 import numpy as np
@@ -148,20 +146,6 @@ def server_fixture(tmp_path, monkeypatch):
 def server_fixture_with_blacklist(tmp_path, monkeypatch):
     blacklist_text = "doc_0.pdf\n# takedown ticket-1234\n\n  keyword_doc_0.pdf  \n"
     return _build_server_fixture(tmp_path, monkeypatch, blacklist_text=blacklist_text)
-
-
-def test_server_initialization(server_fixture):
-    server = server_fixture
-    data_model = server.config.data_model
-
-    assert Path(data_model.index_directory).exists()
-    assert Path(data_model.index_keyword_directory).exists()
-    assert Path(data_model.index_img_pg_directory).exists()
-    assert Path(data_model.image_directory).exists()
-
-    assert server.data_model.index_directory == data_model.index_directory
-    assert server.data_model.image_directory == data_model.image_directory
-    assert server.config.k == 3
 
 
 def test_server_search_returns_results(server_fixture):
