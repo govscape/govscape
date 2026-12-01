@@ -23,12 +23,10 @@ import pytest
 import numpy as np
 
 from govscape.config import DataModel
-from govscape.processing import (
-    Batch,
-    PageImageEmbeddingStage,
-    PDFExtractionStage,
-    TextEmbeddingStage,
-)
+from govscape.processing.page_image_embedding_stage import PageImageEmbeddingStage
+from govscape.processing.pdf_extraction_stage import PDFExtractionStage
+from govscape.processing.processing_stage import Batch
+from govscape.processing.text_embedding_stage import TextEmbeddingStage
 
 TEST_DATA_DIR = Path(__file__).resolve().parent / "test_data"
 CDX_DIR = TEST_DATA_DIR / "cdx"

@@ -4,9 +4,15 @@ import os
 import shutil
 import time
 
-import govscape as gs
 from govscape.config import DataModel
 from govscape.data_loader import RemoteDirectoryIterator, build_data_loader
+from govscape.indexing import (
+    LanceDBKeywordIndex,
+    LuceneKeywordIndex,
+    SQLiteKeywordIndex,
+    TantivyKeywordIndex,
+    WhooshKeywordIndex,
+)
 from govscape.utils import base_argument_parser
 
 logging.basicConfig(
@@ -109,15 +115,15 @@ if __name__ == "__main__":
     def process_txt_files(txt_files):
         time_index_start = time.time()
         if INDEX_TYPE == "LanceDB":
-            index = gs.LanceDBKeywordIndex(local_dm.index_keyword_directory)
+            index = LanceDBKeywordIndex(local_dm.index_keyword_directory)
         elif INDEX_TYPE == "SQLite":
-            index = gs.SQLiteKeywordIndex(local_dm.index_keyword_directory)
+            index = SQLiteKeywordIndex(local_dm.index_keyword_directory)
         elif INDEX_TYPE == "Whoosh":
-            index = gs.WhooshKeywordIndex(local_dm.index_keyword_directory)
+            index = WhooshKeywordIndex(local_dm.index_keyword_directory)
         elif INDEX_TYPE == "Lucene":
-            index = gs.LuceneKeywordIndex(local_dm.index_keyword_directory)
+            index = LuceneKeywordIndex(local_dm.index_keyword_directory)
         elif INDEX_TYPE == "Tantivy":
-            index = gs.TantivyKeywordIndex(local_dm.index_keyword_directory)
+            index = TantivyKeywordIndex(local_dm.index_keyword_directory)
         else:
             raise ValueError(
                 "index_type must be 'LanceDB', 'SQLite', 'Whoosh', 'Lucene', "

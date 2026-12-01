@@ -5,14 +5,14 @@ import pytest
 
 from govscape.config import DataModel
 from govscape.pdf_processing_pipeline import PDFProcessingPipeline
-from govscape.processing import (
-    Batch,
-    PageImageEmbeddingStage,
+from govscape.processing import pdf_extraction_stage
+from govscape.processing.page_image_embedding_stage import PageImageEmbeddingStage
+from govscape.processing.pdf_extraction_stage import (
     PDFExtractionStage,
-    TextEmbeddingStage,
-    pdf_extraction_stage,
+    _convert_single_pdf,
 )
-from govscape.processing.pdf_extraction_stage import _convert_single_pdf
+from govscape.processing.processing_stage import Batch
+from govscape.processing.text_embedding_stage import TextEmbeddingStage
 
 
 @pytest.fixture()

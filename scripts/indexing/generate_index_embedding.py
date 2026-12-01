@@ -6,9 +6,9 @@ import time
 
 import numpy as np
 
-import govscape as gs
 from govscape.config import DataModel
 from govscape.data_loader import RemoteDirectoryIterator, build_data_loader
+from govscape.indexing import FAISSIndex
 from govscape.utils import base_argument_parser
 
 logging.basicConfig(
@@ -151,7 +151,7 @@ if __name__ == "__main__":
     # Adding Embedding Files to the Index and Uploading to S3
     def process_embedding_files(embedding_files):
         time_index_start = time.time()
-        index = gs.FAISSIndex(LOCAL_INDEX_DIR)
+        index = FAISSIndex(LOCAL_INDEX_DIR)
         index.load_index()
 
         names = []

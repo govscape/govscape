@@ -10,14 +10,16 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 from govscape.config import DataModel
-from govscape.processing import Batch, OCRProcessingStage
-from govscape.processing.ocr import (
-    EasyOCRImpl,
-    OLMOcrImpl,
-    TesseractImpl,
+from govscape.processing.ocr.easyocr_impl import EasyOCRImpl
+from govscape.processing.ocr.olmocr_impl import OLMOcrImpl
+from govscape.processing.ocr.tesseract_impl import TesseractImpl
+from govscape.processing.ocr_processing_stage import (
+    MAX_OCR_PIXELS,
+    OCR_DPI,
+    OCRProcessingStage,
 )
-from govscape.processing.ocr_processing_stage import MAX_OCR_PIXELS, OCR_DPI
 from govscape.processing.pdf_extraction_stage import _convert_single_pdf
+from govscape.processing.processing_stage import Batch
 
 
 def _create_test_image(text: str, size=(300, 80)) -> np.ndarray:

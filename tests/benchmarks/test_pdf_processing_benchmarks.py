@@ -12,16 +12,14 @@ from pathlib import Path
 
 from govscape.config import DataModel
 from govscape.pdf_processing_pipeline import PDFProcessingPipeline
-from govscape.processing import (
-    Batch,
-    PageImageEmbeddingStage,
-    PDFExtractionStage,
-    TextEmbeddingStage,
-)
+from govscape.processing.page_image_embedding_stage import PageImageEmbeddingStage
 from govscape.processing.pdf_extraction_stage import (
+    PDFExtractionStage,
     _convert_single_pdf,
     extracted_pdfs,
 )
+from govscape.processing.processing_stage import Batch
+from govscape.processing.text_embedding_stage import TextEmbeddingStage
 
 from .conftest import _timed_stage
 

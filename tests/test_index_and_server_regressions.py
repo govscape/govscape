@@ -22,7 +22,8 @@ import numpy as np
 
 from govscape.config import DataModel, ServerConfig
 from govscape.indexing import FAISSIndex, SQLiteKeywordIndex, SQLiteMetadataIndex
-from govscape.processing import Batch, PDFExtractionStage
+from govscape.processing.pdf_extraction_stage import PDFExtractionStage
+from govscape.processing.processing_stage import Batch
 from govscape.query import EqualityPredicate, Query
 from govscape.server import Server
 from tests.benchmarks.conftest import (

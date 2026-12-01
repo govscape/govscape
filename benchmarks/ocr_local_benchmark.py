@@ -27,7 +27,9 @@ from pathlib import Path
 import numpy as np
 
 from govscape.config import DataModel
-from govscape.processing.ocr import EasyOCRImpl, OLMOcrImpl, TesseractImpl
+from govscape.processing.ocr.easyocr_impl import EasyOCRImpl
+from govscape.processing.ocr.olmocr_impl import OLMOcrImpl
+from govscape.processing.ocr.tesseract_impl import TesseractImpl
 from govscape.processing.pdf_extraction_stage import PDFExtractionStage
 from govscape.processing.processing_stage import Batch
 

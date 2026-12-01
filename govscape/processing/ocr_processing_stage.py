@@ -1,5 +1,6 @@
 """OCR Processing Stage - Extracts text from PDF pages using OCR engines."""
 
+import importlib
 import logging
 import os
 import shutil
@@ -11,7 +12,6 @@ import numpy as np
 
 from PIL import Image
 
-from . import ocr
 from .ocr.base_ocr import BaseOCR
 from .processing_stage import Batch, ProcessingStage
 
@@ -54,10 +54,11 @@ def ocr_render_scale(width: float, height: float) -> float:
     )
 
 
+# ocr_type -> (module in govscape.processing.ocr, class)
 _OCR_ENGINES = {
-    "easyocr": "EasyOCRImpl",
-    "olmocr": "OLMOcrImpl",
-    "tesseract": "TesseractImpl",
+    "easyocr": ("easyocr_impl", "EasyOCRImpl"),
+    "olmocr": ("olmocr_impl", "OLMOcrImpl"),
+    "tesseract": ("tesseract_impl", "TesseractImpl"),
 }
 
 
@@ -66,9 +67,10 @@ def _ocr_engine_class(ocr_type: str) -> type[BaseOCR]:
         raise ValueError(
             f"Unsupported OCR type: {ocr_type}. Must be one of: {list(_OCR_ENGINES)}",
         )
-    # Resolved by name so that only the chosen engine's module, and its
-    # dependencies, are imported.
-    return getattr(ocr, _OCR_ENGINES[ocr_type])
+    # Imported by name so that only the chosen engine's module, and its
+    # dependencies, are loaded.
+    module, name = _OCR_ENGINES[ocr_type]
+    return getattr(importlib.import_module(f".ocr.{module}", __package__), name)
 
 
 class _Page(NamedTuple):

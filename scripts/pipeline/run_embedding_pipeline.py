@@ -8,13 +8,11 @@ import time
 from govscape.config import PDF_ARCHIVE_PDF_DIR, DataModel, digest_shards
 from govscape.data_loader import RemoteDirectoryIterator, build_data_loader
 from govscape.pdf_processing_pipeline import PDFProcessingPipeline
-from govscape.processing import (
-    OCRProcessingStage,
-    PageImageEmbeddingStage,
-    PDFExtractionStage,
-    TextEmbeddingStage,
-)
+from govscape.processing.ocr_processing_stage import OCRProcessingStage
+from govscape.processing.page_image_embedding_stage import PageImageEmbeddingStage
+from govscape.processing.pdf_extraction_stage import PDFExtractionStage
 from govscape.processing.processing_stage import ProcessingStage
+from govscape.processing.text_embedding_stage import TextEmbeddingStage
 from govscape.processing.utils import Download, PageBatch, PageBatcher, Upload
 from govscape.utils import base_argument_parser, str2bool
 
