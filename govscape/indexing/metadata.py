@@ -1,4 +1,3 @@
-# AI modified
 """Metadata index implementations used by serving and filtering planners."""
 
 import os
@@ -16,6 +15,10 @@ from .base import AbstractIndex
 
 # See SQLiteMetadataIndex._read_connection.
 _INHERITED_CONNECTIONS: list[sqlite3.Connection] = []
+
+# Cap on the number of digests returned by _all_digests to avoid pulling an
+# unbounded number of rows into memory.
+_MAX_ALL_DIGESTS = 1_000_000
 
 
 class AbstractMetadataIndex(AbstractIndex, ABC):
@@ -621,7 +624,9 @@ class DuckDBMetadataIndex(AbstractMetadataIndex):
         return candidates
 
     def _all_digests(self) -> set[str]:
-        rows = self.conn.execute("SELECT DISTINCT digest FROM metadata").fetchall()
+        rows = self.conn.execute(
+            "SELECT DISTINCT digest FROM metadata LIMIT ?", [_MAX_ALL_DIGESTS]
+        ).fetchall()
         return {row[0] for row in rows}
 
     def upsert_vectors(self, vector_store_key, vectors, digests, pages):
