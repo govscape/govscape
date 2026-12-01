@@ -22,15 +22,14 @@ class Download(Batch):
 
 @dataclass(kw_only=True)
 class PageBatch(Batch):
-    """Whole extracted PDFs, OCR'd, embedded and uploaded together."""
+    """Whole downloads of extracted PDFs, OCR'd, embedded and uploaded
+    together."""
 
     number: int
     num_pdfs: int = 0
     num_pages: int = 0
-    # Saved once this batch is uploaded: the checkpoints of the downloads all of
-    # whose PDFs are in this batch or earlier ones. A batch may hold only
-    # checkpoints (num_pdfs == 0), e.g. when a download's last PDF fills the
-    # previous batch.
+    # Saved once this batch is uploaded: the checkpoints of the downloads in it.
+    # (A download with no PDFs that could be extracted still has one.)
     checkpoints: list[tuple[RemoteDirectoryIterator, dict]] = field(
         default_factory=list
     )
@@ -41,8 +40,10 @@ class PageBatcher(ProcessingStage):
     pages (except the last), in directories work_dir/pages_<number>.
 
     PDFs range from 1 to over 10,000 pages, so the stages whose work goes with the
-    page count get batches of pages rather than of PDFs. A PDF is never split
-    across batches. Each PDF's extracted files are moved, not copied, and each
+    page count get batches of pages rather than of PDFs. A batch holds whole
+    downloads, so the checkpoint saved after it's uploaded covers exactly its
+    PDFs: a restarted run never redoes, and uploads again, a PDF already
+    uploaded. Each PDF's extracted files are moved, not copied, and each
     download's directory is deleted once its PDFs are moved.
     """
 
@@ -71,11 +72,11 @@ class PageBatcher(ProcessingStage):
                         os.rename(source, destination)
                 batch.num_pdfs += 1
                 batch.num_pages += num_pages
-                if batch.num_pages >= self.pages_per_batch:
-                    yield batch
-                    batch = self._new_batch(batch.number + 1)
             shutil.rmtree(download.data_model.data_dir)
             batch.checkpoints.append((download.pdf_iter, download.checkpoint))
+            if batch.num_pages >= self.pages_per_batch:
+                yield batch
+                batch = self._new_batch(batch.number + 1)
         if batch.num_pdfs or batch.checkpoints:
             yield batch
 

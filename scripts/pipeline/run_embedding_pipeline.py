@@ -116,10 +116,11 @@ def main():
         "--pages_per_batch",
         type=int,
         default=15000,
-        help="Pages to OCR, embed and upload together. PDFs are downloaded and "
-        "extracted --batch_size at a time, then regrouped by page count, since PDFs "
-        "range from 1 to over 10,000 pages. A PDF is never split across these "
-        "batches (though long PDFs are extracted in parallel page ranges).",
+        help="Pages to OCR, embed and upload together, at least. PDFs are "
+        "downloaded and extracted --batch_size at a time, then regrouped by page "
+        "count, since PDFs range from 1 to over 10,000 pages: whole downloads are "
+        "grouped until they have this many pages. A smaller --batch_size makes "
+        "the page batches closer to this size.",
     )
     # No cap unless --num_pages_to_process or --max_pdfs is given.
     parser.set_defaults(num_pages_to_process=None)

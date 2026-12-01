@@ -1,5 +1,8 @@
+import json
+import os
 import shutil
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -10,6 +13,7 @@ from govscape.processing.page_image_embedding_stage import PageImageEmbeddingSta
 from govscape.processing.pdf_extraction_stage import PDFExtractionStage
 from govscape.processing.processing_stage import Batch
 from govscape.processing.text_embedding_stage import TextEmbeddingStage
+from govscape.processing.utils import Download, PageBatcher
 
 
 @pytest.fixture()
@@ -95,3 +99,40 @@ def test_long_pdfs_are_extracted_in_page_ranges_with_the_same_result(
     in_ranges = extract(tmp_path / "in_ranges")
     assert in_ranges.keys() == whole.keys()
     assert in_ranges == whole
+
+
+def _download(work_dir: Path, number: int, page_counts: list[int]) -> Download:
+    """A Download of extracted PDFs with these page counts."""
+    data_model = DataModel(str(work_dir / f"download_{number}"))
+    for i, num_pages in enumerate(page_counts):
+        digest = f"D{number}P{i}"
+        os.makedirs(data_model.metadata_pdf_directory(digest))
+        with open(data_model.metadata_file_path(digest), "w") as f:
+            json.dump({"num_pages": num_pages}, f)
+    return Download(data_model, pdf_iter=MagicMock(), checkpoint={"after": number})
+
+
+def test_page_batches_hold_whole_downloads(tmp_path):
+    """Each page batch carries the checkpoints of exactly the downloads whose
+    PDFs it holds, so a run resumed from a saved checkpoint never redoes a PDF
+    that was already uploaded."""
+    downloads = [
+        _download(tmp_path, n, pages)
+        for n, pages in enumerate([[6, 6], [3], [10, 1], [2]])
+    ]
+    batcher = PageBatcher(str(tmp_path), pages_per_batch=10)
+
+    batches = [
+        (
+            sorted(os.listdir(batch.data_model.metadata_directory)),
+            [checkpoint for _, checkpoint in batch.checkpoints],
+            batch.num_pages,
+        )
+        for batch in batcher.process_stream(iter(downloads))
+    ]
+
+    assert batches == [
+        (["D0P0", "D0P1"], [{"after": 0}], 12),
+        (["D1P0", "D2P0", "D2P1"], [{"after": 1}, {"after": 2}], 14),
+        (["D3P0"], [{"after": 3}], 2),
+    ]
