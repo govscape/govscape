@@ -16,11 +16,8 @@ from govscape.processing.ocr import (
     OLMOcrImpl,
     TesseractImpl,
 )
-from govscape.processing.pdf_extraction_stage import (
-    MAX_OCR_PIXELS,
-    OCR_DPI,
-    _convert_single_pdf,
-)
+from govscape.processing.ocr_processing_stage import MAX_OCR_PIXELS, OCR_DPI
+from govscape.processing.pdf_extraction_stage import _convert_single_pdf
 
 
 def _create_test_image(text: str, size=(300, 80)) -> np.ndarray:

@@ -15,6 +15,45 @@ from . import ocr
 from .ocr.base_ocr import BaseOCR
 from .processing_stage import Batch, ProcessingStage
 
+# PDFExtractionStage (with render_ocr_pages) decides which pages need OCR, with
+# needs_ocr(), and renders them at ocr_render_scale(), as it extracts them.
+
+# A page needs OCR if its PDF text layer is missing or nearly empty (e.g. a bare
+# page number)...
+MAX_TEXT_LAYER_CHARS = 20
+# ...and it isn't blank: at least MIN_INK_FRACTION of its pixels are darker than
+# INK_LEVEL. On a sample of the archive's pages without a text layer, this
+# excluded only truly blank pages (~9% of them).
+INK_LEVEL = 160
+MIN_INK_FRACTION = 0.002
+
+# pdfium renders at 72 dpi (one pixel per PDF point) at scale 1.
+PDF_POINTS_PER_INCH = 72
+# Tesseract is most accurate on text rendered at about 300 dpi.
+OCR_DPI = 300
+# Tesseract's time grows much faster than a page's pixels: a 43x35 in drawing at
+# 300 dpi (114 MP) takes ~160 s against ~1 s for a letter page (8 MP). Larger
+# pages are rendered for OCR at a lower dpi, to about this many pixels.
+MAX_OCR_PIXELS = 40_000_000
+
+
+def needs_ocr(page_text: str, page_image: Image.Image) -> bool:
+    """Whether a page, given its text layer and its 72 dpi render, needs OCR."""
+    if len(page_text.strip()) > MAX_TEXT_LAYER_CHARS:
+        return False
+    gray = np.asarray(page_image.convert("L"))
+    return bool((gray < INK_LEVEL).mean() >= MIN_INK_FRACTION)
+
+
+def ocr_render_scale(width: float, height: float) -> float:
+    """The pdfium render scale for OCR of a page width x height points: OCR_DPI,
+    lowered for large-format pages (drawings, maps) to stay within
+    MAX_OCR_PIXELS."""
+    return min(
+        OCR_DPI / PDF_POINTS_PER_INCH, (MAX_OCR_PIXELS / (width * height)) ** 0.5
+    )
+
+
 _OCR_ENGINES = {
     "easyocr": "EasyOCRImpl",
     "olmocr": "OLMOcrImpl",

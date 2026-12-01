@@ -4,40 +4,15 @@ import os
 import shutil
 from multiprocessing import get_context
 
-import numpy as np
-
 import pypdfium2
-from PIL import Image
 
 from ..config import DataModel
+from .ocr_processing_stage import needs_ocr, ocr_render_scale
 from .processing_stage import Batch, ProcessingStage
 
-# pdfium renders at 72 dpi (one pixel per PDF point) at scale 1.
-PDF_POINTS_PER_INCH = 72
-# Tesseract is most accurate on text rendered at about 300 dpi.
-OCR_DPI = 300
-# A page needs OCR if its PDF text layer is missing or nearly empty (e.g. a bare
-# page number)...
-MAX_TEXT_LAYER_CHARS = 20
-# ...and it isn't blank: at least MIN_INK_FRACTION of its pixels are darker than
-# INK_LEVEL. On a sample of the archive's pages without a text layer, this
-# excluded only truly blank pages (~9% of them).
-INK_LEVEL = 160
-MIN_INK_FRACTION = 0.002
-# Tesseract's time grows much faster than a page's pixels: a 43x35 in drawing at
-# 300 dpi (114 MP) takes ~160 s against ~1 s for a letter page (8 MP). Larger
-# pages are rendered for OCR at a lower dpi, to about this many pixels.
-MAX_OCR_PIXELS = 40_000_000
 # Long PDFs are extracted in tasks of this many pages, so one 10,000-page PDF
 # doesn't keep a single process busy while the others sit idle.
 PAGES_PER_TASK = 100
-
-
-def needs_ocr(page_text: str, page_image: Image.Image) -> bool:
-    if len(page_text.strip()) > MAX_TEXT_LAYER_CHARS:
-        return False
-    gray = np.asarray(page_image.convert("L"))
-    return bool((gray < INK_LEVEL).mean() >= MIN_INK_FRACTION)
 
 
 def extracted_pdfs(data_model: DataModel) -> list[tuple[str, int]]:
@@ -108,13 +83,7 @@ def _convert_pages(
             image = page.render(scale=1.0).to_pil()
             ocr_image = None
             if render_ocr_pages and needs_ocr(page_text, image):
-                # At OCR_DPI, lowered for large-format pages (drawings, maps) so
-                # the render stays within MAX_OCR_PIXELS.
-                width, height = page.get_size()
-                scale = min(
-                    OCR_DPI / PDF_POINTS_PER_INCH,
-                    (MAX_OCR_PIXELS / (width * height)) ** 0.5,
-                )
+                scale = ocr_render_scale(*page.get_size())
                 ocr_image = page.render(scale=scale, grayscale=True).to_pil()
         except Exception:
             return False
