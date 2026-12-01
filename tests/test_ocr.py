@@ -13,8 +13,8 @@ from govscape.config import DataModel
 from govscape.processing import Batch, OCRProcessingStage
 from govscape.processing.ocr import (
     EasyOCRImpl,
-    OcrMyPDFImpl,
     OLMOcrImpl,
+    TesseractImpl,
 )
 from govscape.processing.pdf_extraction_stage import (
     MAX_OCR_PIXELS,
@@ -44,7 +44,7 @@ def _scanned_page() -> Image.Image:
 OCR_IMPLS = [
     (EasyOCRImpl, {"languages": ["en"], "gpu": False}, "easyocr"),
     (OLMOcrImpl, {"model_name": "default"}, "olmocr"),
-    (OcrMyPDFImpl, {"language": "eng"}, "pytesseract"),
+    (TesseractImpl, {"language": "eng"}, "pytesseract"),
 ]
 
 
@@ -113,7 +113,7 @@ def test_scanned_pdf_is_extracted_and_ocred(tmp_path):
     _scanned_page().save(pdf_path, format="PDF")
     _convert_single_pdf(data_model, pdf_path, render_ocr_pages=True)
 
-    OCRProcessingStage(ocr_type="ocrmypdf", num_processes=1).process(Batch(data_model))
+    OCRProcessingStage(ocr_type="tesseract", num_processes=1).process(Batch(data_model))
 
     with open(data_model.txt_page_path(digest, 0), encoding="utf-8") as f:
         assert "SCANNED REPORT TEXT" in f.read()
@@ -124,7 +124,7 @@ def test_tesseract_is_stopped_at_its_time_limit(monkeypatch):
     pytest.importorskip("pytesseract")
     if shutil.which("tesseract") is None:
         pytest.skip("tesseract binary not installed")
-    monkeypatch.setattr(OcrMyPDFImpl, "TIMEOUT_S", 0.01)
-    monkeypatch.setattr(OcrMyPDFImpl, "RETRY_TIMEOUT_S", 0.01)
+    monkeypatch.setattr(TesseractImpl, "TIMEOUT_S", 0.01)
+    monkeypatch.setattr(TesseractImpl, "RETRY_TIMEOUT_S", 0.01)
     page = _create_test_image("SLOW PAGE " * 20, (2400, 3000))
-    assert OcrMyPDFImpl(max_workers=1).extract_text([page]) == [None]
+    assert TesseractImpl(max_workers=1).extract_text([page]) == [None]

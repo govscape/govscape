@@ -63,10 +63,9 @@ whoosh = "^2.7.4"
 # Optional OCR engine backends. Each implementation guards its import, so these
 # are only required when the corresponding `ocr_type` is used. Install a backend
 # with e.g. `poetry install --extras ocr` (all engines) or `--extras easyocr`.
-# Note: the `ocrmypdf` backend also needs the Tesseract system binary, which is
+# Note: the `tesseract` backend also needs the Tesseract system binary, which is
 # not a Python package (see the module README).
 easyocr = { version = "^1.7.2", optional = true }
-ocrmypdf = { version = "^17.14", optional = true }
 olmocr = { version = "^0.4.27", optional = true }
 opencv-python = { version = ">=4.11", optional = true }
 pytesseract = { version = "^0.3.10", optional = true }
@@ -83,12 +82,11 @@ tantivy = ">=0.24,<1"
 [tool.poetry.extras]
 easyocr = ["opencv-python", "easyocr"]
 olmocr = ["opencv-python", "olmocr"]
-ocrmypdf = ["opencv-python", "ocrmypdf", "pytesseract"]
+tesseract = ["pytesseract"]
 ocr = [
     "opencv-python",
     "easyocr",
     "olmocr",
-    "ocrmypdf",
     "pytesseract",
 ]
 

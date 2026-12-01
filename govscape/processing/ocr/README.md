@@ -26,9 +26,8 @@ All OCR implementations inherit from `BaseOCR` and must implement:
    - Customizable model selection
    - Good for specialized documents
 
-3. **OcrMyPDF** (`ocrmypdf_impl.py`)
-   - Built on Tesseract OCR engine
-   - Integrates with ocrmypdf library
+3. **Tesseract** (`tesseract_impl.py`)
+   - Runs the Tesseract OCR engine through pytesseract
    - Simpler setup, widely supported languages
 
 #### OCRProcessingStage
@@ -55,9 +54,9 @@ poetry install --extras ocr        # all engines
 poetry install --extras easyocr    # a single engine
 ```
 
-Available extras: `easyocr`, `olmocr`, `ocrmypdf`, and `ocr` (all).
+Available extras: `easyocr`, `olmocr`, `tesseract`, and `ocr` (all).
 
-The `ocrmypdf` backend additionally requires the Tesseract system binary, which
+The `tesseract` backend additionally requires the Tesseract system binary, which
 is not a Python package:
 
 ```bash
@@ -69,7 +68,7 @@ is not a Python package:
 
 ### OCRProcessingStage Parameters
 
-- `ocr_type` (str): Type of OCR engine ('easyocr', 'olmocr', 'ocrmypdf')
+- `ocr_type` (str): Type of OCR engine ('easyocr', 'olmocr', 'tesseract')
 - `**ocr_kwargs`: Engine-specific parameters
 
 ### EasyOCR Options
@@ -89,12 +88,11 @@ OCRProcessingStage(
 )
 ```
 
-### OcrMyPDF Options
+### Tesseract Options
 ```python
 OCRProcessingStage(
-    ocr_type="ocrmypdf",
+    ocr_type="tesseract",
     language="eng",  # Tesseract language code
-    output_type="txt",  # Output format
 )
 ```
 
@@ -160,5 +158,4 @@ poetry run pytest tests/test_ocr.py::test_easyocr -v
 ## References
 
 - [EasyOCR Documentation](https://github.com/JaidedAI/EasyOCR)
-- [OcrMyPDF Documentation](https://ocrmypdf.readthedocs.io/)
 - [Tesseract OCR](https://github.com/tesseract-ocr/tesseract)

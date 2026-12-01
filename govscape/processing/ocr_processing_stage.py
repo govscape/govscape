@@ -18,7 +18,7 @@ from .processing_stage import Batch, ProcessingStage
 _OCR_ENGINES = {
     "easyocr": "EasyOCRImpl",
     "olmocr": "OLMOcrImpl",
-    "ocrmypdf": "OcrMyPDFImpl",
+    "tesseract": "TesseractImpl",
 }
 
 
@@ -59,7 +59,7 @@ class OCRProcessingStage(ProcessingStage):
         **engine_kwargs,
     ):
         cpus = os.cpu_count() or 1
-        if ocr_type == "ocrmypdf":
+        if ocr_type == "tesseract":
             # One single-threaded Tesseract per CPU, each handed a few pages at a
             # time as it finishes, so no CPU waits on another's slowest page.
             default_processes, default_pages_per_batch = cpus, 4

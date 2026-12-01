@@ -1,4 +1,4 @@
-"""OcrMyPDF implementation."""
+"""Tesseract implementation."""
 
 import logging
 import os
@@ -11,19 +11,14 @@ from PIL import Image
 from .base_ocr import BaseOCR
 
 try:
-    import ocrmypdf
     import pytesseract
 except ImportError:
-    ocrmypdf = None
     pytesseract = None
 
 
-class OcrMyPDFImpl(BaseOCR):
-    """OCR implementation using Tesseract, through pytesseract.
-
-    Selected as ``ocr_type="ocrmypdf"``, the package it is installed with (the
-    ``ocrmypdf`` extra); it doesn't run OcrMyPDF itself.
-    """
+class TesseractImpl(BaseOCR):
+    """OCR implementation using Tesseract, through pytesseract
+    (``ocr_type="tesseract"``)."""
 
     # Per-page limits on Tesseract's time, for the first attempt and for a retry
     # at half the resolution.
@@ -33,14 +28,11 @@ class OcrMyPDFImpl(BaseOCR):
     def __init__(
         self,
         language: str = "eng",
-        output_type: str = "txt",
         max_workers: int | None = None,
     ):
-        """Initialize OcrMyPDF.
-
+        """
         Args:
             language: Tesseract language code (e.g., 'eng', 'fra'). Defaults to 'eng'.
-            output_type: Output type ('txt' or 'searchable_pdf'). Defaults to 'txt'.
             max_workers: Number of pages to OCR concurrently. Defaults to one per
                 CPU; set to 1 to disable concurrency.
         """
@@ -48,26 +40,17 @@ class OcrMyPDFImpl(BaseOCR):
         # this engine parallelises across pages instead, which scales better.
         os.environ.setdefault("OMP_THREAD_LIMIT", "1")
         self.language = language
-        self.output_type = output_type
         self.max_workers = max_workers or os.cpu_count() or 1
         self.logger = logging.getLogger(__name__)
 
     def validate(self) -> None:
-        """Validate OcrMyPDF installation and dependencies."""
-        if ocrmypdf is None:
-            raise ImportError(
-                "ocrmypdf is not installed. Install it with: pip install ocrmypdf"
-            )
-
+        """Validate the pytesseract installation."""
         if pytesseract is None:
             raise ImportError(
-                "pytesseract is not installed. Install it with: pip install pytesseract"
+                "pytesseract is not installed. Install it with: "
+                "poetry install --extras tesseract"
             )
-
-        self.logger.info(
-            f"OcrMyPDF initialized with language: {self.language}, "
-            f"output: {self.output_type}"
-        )
+        self.logger.info(f"Tesseract initialized with language: {self.language}")
 
     def extract_text(self, images: list[np.ndarray]) -> list[str | None]:
         """Extract text from a batch of images using Tesseract.

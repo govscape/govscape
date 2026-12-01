@@ -5,7 +5,7 @@ PDFExtractionStage, then times each OCR engine.
 
 Example:
     poetry run python -m govscape.benchmarks.ocr_benchmark \
-        --num-pdfs 10 --engines easyocr ocrmypdf
+        --num-pdfs 10 --engines easyocr tesseract
 """
 
 from __future__ import annotations
@@ -35,12 +35,12 @@ from govscape.processing.processing_stage import Batch
 DEFAULT_BUCKET = PDF_ARCHIVE_BUCKET
 DEFAULT_PREFIX = PDF_ARCHIVE_PDF_DIR
 DEFAULT_NUM_PDFS = 10
-DEFAULT_ENGINES = ["easyocr", "olmocr", "ocrmypdf"]
+DEFAULT_ENGINES = ["easyocr", "olmocr", "tesseract"]
 
 ENGINE_DEFAULT_KWARGS: dict[str, dict] = {
     "easyocr": {"languages": ["en"], "gpu": False},
     "olmocr": {"model_name": "default"},
-    "ocrmypdf": {"language": "eng", "output_type": "txt"},
+    "tesseract": {"language": "eng"},
 }
 
 

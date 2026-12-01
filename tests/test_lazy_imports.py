@@ -9,7 +9,7 @@ def test_pdf_extraction_and_tesseract_workers_do_not_load_torch():
     code = (
         "import sys, govscape, govscape.processing.pdf_extraction_stage;"
         "from govscape.processing.ocr_processing_stage import _ocr_engine_class;"
-        "_ocr_engine_class('ocrmypdf');"
+        "_ocr_engine_class('tesseract');"
         "print('torch' in sys.modules)"
     )
     result = subprocess.run(

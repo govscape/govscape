@@ -86,7 +86,7 @@ def main():
     parser.add_argument(
         "--ocr_type",
         type=str,
-        help="OCR engine type (easyocr, olmocr, ocrmypdf)",
+        help="OCR engine type (easyocr, olmocr, tesseract)",
         default="easyocr",
     )
     parser.add_argument(

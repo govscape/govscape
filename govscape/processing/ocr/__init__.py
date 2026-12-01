@@ -8,7 +8,7 @@ _EXPORTS = {
     "BaseOCR": "base_ocr",
     "EasyOCRImpl": "easyocr_impl",
     "OLMOcrImpl": "olmocr_impl",
-    "OcrMyPDFImpl": "ocrmypdf_impl",
+    "TesseractImpl": "tesseract_impl",
 }
 
 __all__ = list(_EXPORTS)

@@ -27,14 +27,14 @@ from pathlib import Path
 import numpy as np
 
 from govscape.config import DataModel
-from govscape.processing.ocr import EasyOCRImpl, OcrMyPDFImpl, OLMOcrImpl
+from govscape.processing.ocr import EasyOCRImpl, OLMOcrImpl, TesseractImpl
 from govscape.processing.pdf_extraction_stage import PDFExtractionStage
 from govscape.processing.processing_stage import Batch
 
 ENGINE_CLASSES = {
     "easyocr": EasyOCRImpl,
     "olmocr": OLMOcrImpl,
-    "ocrmypdf": OcrMyPDFImpl,
+    "tesseract": TesseractImpl,
 }
 
 
@@ -181,9 +181,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Comma-separated recognition batch sizes to sweep for easyocr.",
     )
     parser.add_argument(
-        "--ocrmypdf-workers",
+        "--tesseract-workers",
         default="1,8",
-        help="Comma-separated concurrency levels to sweep for ocrmypdf.",
+        help="Comma-separated concurrency levels to sweep for tesseract.",
     )
     return parser.parse_args(argv)
 
@@ -200,10 +200,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             (f"easyocr bs={bs}", {"gpu": args.gpu, "batch_size": int(bs)})
             for bs in args.easyocr_batch_sizes.split(",")
         ]
-    elif args.engine == "ocrmypdf":
+    elif args.engine == "tesseract":
         configs = [
-            (f"ocrmypdf workers={w}", {"max_workers": int(w)})
-            for w in args.ocrmypdf_workers.split(",")
+            (f"tesseract workers={w}", {"max_workers": int(w)})
+            for w in args.tesseract_workers.split(",")
         ]
     else:
         configs = [(args.engine, {})]
