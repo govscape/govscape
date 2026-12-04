@@ -28,7 +28,9 @@ write_files:
         [ -z "$vllm_image" ] && return 0
         docker pull "$vllm_image" || return 1
         # vllm_extra_args is unquoted on purpose: it may hold several arguments.
-        docker run -d --name govscape-vllm --network govscape --gpus all $vllm_log_opts \
+        # --ipc=host: with several GPUs (--data-parallel-size), vLLM's processes
+        # share more memory than Docker's default 64 MB /dev/shm.
+        docker run -d --name govscape-vllm --network govscape --gpus all --ipc=host $vllm_log_opts \
           -p 127.0.0.1:8000:8000 \
           -v /var/lib/govscape-ingest/hf-cache:/root/.cache/huggingface \
           --entrypoint vllm "$vllm_image" \
