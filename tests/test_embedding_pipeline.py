@@ -1,6 +1,7 @@
 import json
 import os
 import shutil
+import time
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -110,6 +111,28 @@ def _download(work_dir: Path, number: int, page_counts: list[int]) -> Download:
         with open(data_model.metadata_file_path(digest), "w") as f:
             json.dump({"num_pages": num_pages}, f)
     return Download(data_model, pdf_iter=MagicMock(), checkpoint={"after": number})
+
+
+def test_extraction_tasks_give_up_once_stalled():
+    start = time.time()
+    results = pdf_extraction_stage._run_tasks(
+        time.sleep,
+        [(0,), (600,), (0,)],
+        processes=2,
+        abandoned="abandoned",
+        stall_seconds=5,
+    )
+    # The finished tasks keep their results; the stuck one is killed, not waited on.
+    assert results == [None, "abandoned", None]
+    assert time.time() - start < 60
+    assert pdf_extraction_stage._run_tasks(
+        pow, [(2, 3), (3, 2)], processes=2, abandoned=None
+    ) == [8, 9]
+    # Errors in a task (e.g. a full disk) aren't treated as stalls: they're raised.
+    with pytest.raises(ValueError):
+        pdf_extraction_stage._run_tasks(
+            int, [("1",), ("x",)], processes=2, abandoned=None
+        )
 
 
 def test_page_batches_hold_whole_downloads(tmp_path):

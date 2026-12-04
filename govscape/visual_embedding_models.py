@@ -133,8 +133,12 @@ class CLIP_VisualEmbeddingModel(LazyDeviceModel, VisualEmbeddingModel):
 
         return image_embedding[0].float().cpu().numpy()
 
-    # Images per batch for decoding, preprocessing and the forward pass.
+    # Most images, and most pixels, per batch for decoding, preprocessing and the
+    # forward pass. The processor stacks same-size images and resizes them as
+    # float32, so a batch of 128M pixels takes about 1.5 GB of GPU memory however
+    # large its pages are; 256 full-size scans would take over 10 GB.
     IMAGE_BATCH_SIZE = 256
+    IMAGE_BATCH_PIXELS = 128_000_000
 
     def encode_images(self, jpg_paths):
         """Embed page images, one row per path, in order; images that can't be
@@ -145,10 +149,9 @@ class CLIP_VisualEmbeddingModel(LazyDeviceModel, VisualEmbeddingModel):
         """
         embeddings = np.zeros((len(jpg_paths), self.d), dtype=np.float32)
         failed = 0
-        for start in range(0, len(jpg_paths), self.IMAGE_BATCH_SIZE):
-            batch_paths = jpg_paths[start : start + self.IMAGE_BATCH_SIZE]
-            rows, images = self._decode_images(batch_paths)
-            failed += len(batch_paths) - len(rows)
+        for batch in self._image_batches(jpg_paths):
+            rows, images = self._decode_images([jpg_paths[i] for i in batch])
+            failed += len(batch) - len(rows)
             if not images:
                 continue
             pixels = self.processor.image_processor(
@@ -159,7 +162,7 @@ class CLIP_VisualEmbeddingModel(LazyDeviceModel, VisualEmbeddingModel):
                     pixel_values=pixels.to(self.device, self.model.dtype)
                 ).pooler_output.float()
                 features = features / features.norm(dim=-1, keepdim=True)
-            embeddings[[start + row for row in rows]] = features.float().cpu().numpy()
+            embeddings[[batch[row] for row in rows]] = features.float().cpu().numpy()
         if failed:
             logging.warning(
                 "%d of %d images failed to load; using zero embeddings for them",
@@ -167,6 +170,31 @@ class CLIP_VisualEmbeddingModel(LazyDeviceModel, VisualEmbeddingModel):
                 len(jpg_paths),
             )
         return embeddings
+
+    def _image_batches(self, jpg_paths):
+        """Split the indices of jpg_paths into consecutive batches of at most
+        IMAGE_BATCH_SIZE images and IMAGE_BATCH_PIXELS pixels (an image larger than
+        that is a batch of its own)."""
+        batch: list[int] = []
+        batch_pixels = 0
+        for i, path in enumerate(jpg_paths):
+            try:
+                with Image.open(path) as image:  # Reads only the header.
+                    width, height = image.size
+                    pixels = width * height
+            except (OSError, Image.DecompressionBombError):
+                # Unreadable, or too large for PIL to open: a batch of its own.
+                pixels = self.IMAGE_BATCH_PIXELS
+            if batch and (
+                len(batch) == self.IMAGE_BATCH_SIZE
+                or batch_pixels + pixels > self.IMAGE_BATCH_PIXELS
+            ):
+                yield batch
+                batch, batch_pixels = [], 0
+            batch.append(i)
+            batch_pixels += pixels
+        if batch:
+            yield batch
 
     def _decode_images(self, paths):
         """Return (indices of the decodable images in paths, decoded images)."""
