@@ -1,3 +1,4 @@
+import errno
 import json
 import os
 import shutil
@@ -6,6 +7,8 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
+
+from PIL import Image
 
 from govscape.config import DataModel
 from govscape.pdf_processing_pipeline import PDFProcessingPipeline
@@ -111,6 +114,31 @@ def _download(work_dir: Path, number: int, page_counts: list[int]) -> Download:
         with open(data_model.metadata_file_path(digest), "w") as f:
             json.dump({"num_pages": num_pages}, f)
     return Download(data_model, pdf_iter=MagicMock(), checkpoint={"after": number})
+
+
+def test_write_errors_fail_the_pdf_unless_the_disk_is_full(sample_pdfs, monkeypatch):
+    data_model, pdf_files = sample_pdfs
+    args = (data_model, pdf_files[0], 0, 1, False)
+
+    def save(error):
+        def raise_error(*args, **kwargs):
+            raise error
+
+        return raise_error
+
+    # e.g. a page too large for JPEG: the PDF fails, the batch goes on.
+    monkeypatch.setattr(
+        Image.Image, "save", save(OSError("broken data stream when writing image file"))
+    )
+    assert not pdf_extraction_stage._convert_pages(*args)
+    monkeypatch.setattr(Image.Image, "save", save(ValueError("bad image")))
+    assert not pdf_extraction_stage._convert_pages(*args)
+    # A full disk fails the batch.
+    monkeypatch.setattr(
+        Image.Image, "save", save(OSError(errno.ENOSPC, "No space left on device"))
+    )
+    with pytest.raises(OSError):
+        pdf_extraction_stage._convert_pages(*args)
 
 
 def test_extraction_tasks_give_up_once_stalled():

@@ -1,3 +1,4 @@
+import errno
 import json
 import logging
 import os
@@ -21,6 +22,8 @@ PAGES_PER_TASK = 100
 # on, and their PDFs are treated as unparseable: a page with enormous vector
 # content can take pdfium hours to render, and it would hold up the whole batch.
 STALL_SECONDS = 600
+
+DISK_FULL_ERRNOS = (errno.ENOSPC, errno.EDQUOT)
 
 
 def extracted_pdfs(data_model: DataModel) -> list[tuple[str, int]]:
@@ -95,20 +98,27 @@ def _convert_pages(
                 ocr_image = page.render(scale=scale, grayscale=True).to_pil()
         except Exception:
             return False
-        # Errors while writing (e.g. a full disk) aren't the PDF's fault, so they
-        # propagate and fail the batch instead.
-        if page_text:
-            with open(
-                data_model.txt_page_path(pdf_name, page_num), "w", encoding="utf-8"
-            ) as text_file:
-                text_file.write(page_text)
-        image.save(data_model.img_page_path(pdf_name, page_num), format="JPEG")
-        if ocr_image is not None:
-            ocr_path = data_model.ocr_img_page_path(pdf_name, page_num)
-            os.makedirs(os.path.dirname(ocr_path), exist_ok=True)
-            # PNG: JPEG artifacts around glyphs cost OCR accuracy. The render is
-            # read once and deleted, so favour fast compression over small files.
-            ocr_image.save(ocr_path, format="PNG", compress_level=1)
+        # A full disk isn't the PDF's fault, so it fails the batch; any other error
+        # while writing (e.g. a page too large for JPEG) fails just the PDF.
+        try:
+            if page_text:
+                with open(
+                    data_model.txt_page_path(pdf_name, page_num), "w", encoding="utf-8"
+                ) as text_file:
+                    text_file.write(page_text)
+            image.save(data_model.img_page_path(pdf_name, page_num), format="JPEG")
+            if ocr_image is not None:
+                ocr_path = data_model.ocr_img_page_path(pdf_name, page_num)
+                os.makedirs(os.path.dirname(ocr_path), exist_ok=True)
+                # PNG: JPEG artifacts around glyphs cost OCR accuracy. The render
+                # is read once and deleted, so favour fast compression over size.
+                ocr_image.save(ocr_path, format="PNG", compress_level=1)
+        except OSError as error:
+            if error.errno in DISK_FULL_ERRNOS:
+                raise
+            return False
+        except Exception:
+            return False
     return True
 
 
