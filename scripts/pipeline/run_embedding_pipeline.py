@@ -1,12 +1,19 @@
 import json
 import logging
+import math
 import os
 import shutil
 import time
 
-import govscape as gs
-from govscape.config import PDF_ARCHIVE_PDF_DIR, DataModel
+from govscape.config import PDF_ARCHIVE_PDF_DIR, DataModel, digest_shards
 from govscape.data_loader import RemoteDirectoryIterator, build_data_loader
+from govscape.pdf_processing_pipeline import PDFProcessingPipeline
+from govscape.processing.ocr_processing_stage import OCRProcessingStage
+from govscape.processing.page_image_embedding_stage import PageImageEmbeddingStage
+from govscape.processing.pdf_extraction_stage import PDFExtractionStage
+from govscape.processing.processing_stage import ProcessingStage
+from govscape.processing.text_embedding_stage import TextEmbeddingStage
+from govscape.processing.utils import Download, PageBatch, PageBatcher, Upload
 from govscape.utils import base_argument_parser, str2bool
 
 logging.basicConfig(
@@ -14,100 +21,6 @@ logging.basicConfig(
     datefmt="%Y-%m-%d %H:%M:%S",
     level=logging.INFO,
 )
-
-
-# processing the pdfs: running through embedding pipeline and uploading to s3
-def process_pdfs(
-    pdf_files,
-    processor,
-    do_text_embedding,
-    do_img_embedding,
-    do_metadata_collection,
-    do_ocr,
-    pipeline_times,
-    data_loader,
-    local_dm,
-    remote_dm,
-):
-    print("Do_Text_embedding: ", do_text_embedding)
-    print("Do_Img_embedding: ", do_img_embedding)
-    print("Do_Metadata_collection: ", do_metadata_collection)
-    print("Do_OCR: ", do_ocr)
-
-    # PROCESS PDFS HERE
-    pdf_to_txt_img_time, ocr_time, text_embed_time, img_embed_time = (
-        processor.process_pdfs(
-            pdf_files,
-            do_text_embedding,
-            do_img_embedding,
-            do_metadata_collection,
-            do_ocr,
-        )
-    )
-    pipeline_times["pdf_to_txt_img_time"] += pdf_to_txt_img_time
-    pipeline_times["ocr_time"] += ocr_time
-    pipeline_times["text_embed_time"] += text_embed_time
-    pipeline_times["img_embed_time"] += img_embed_time
-
-    time1 = time.time()
-    # UPLOADING EMBEDDINGS, TXTS, IMAGES TO S3 HERE
-    if do_text_embedding or do_img_embedding or do_metadata_collection:
-        data_loader.upload_directory(
-            local_dm.txt_directory, remote_dm.txt_directory, compress=True
-        )
-        print("finished uploading txt")
-
-        data_loader.upload_directory(
-            local_dm.image_directory, remote_dm.image_directory, compress=False
-        )
-        print("finished uploading img")
-
-        data_loader.upload_directory(
-            local_dm.metadata_directory, remote_dm.metadata_directory, compress=True
-        )
-        print("finished uploading metadata")
-
-    if do_text_embedding:
-        data_loader.upload_directory(
-            local_dm.embedding_directory,
-            remote_dm.embedding_directory,
-            compress=True,
-        )
-        print("finished uploading embeddings")
-
-    if do_img_embedding:
-        data_loader.upload_directory(
-            local_dm.embedding_img_pg_directory,
-            remote_dm.embedding_img_pg_directory,
-            compress=True,
-        )
-        print("finished uploading embed img pg")
-    time2 = time.time()
-
-    pipeline_times["upload"] += time2 - time1
-    pipeline_times["pdfs_processed"] += len(pdf_files)
-
-    print("finished uploading current batch")
-    print("pipeline times: ", pipeline_times)
-
-
-def cleanup(local_dm, local_pdf_dir):
-    if os.path.exists(local_dm.data_dir):
-        if os.path.exists(local_dm.txt_directory):
-            shutil.rmtree(local_dm.txt_directory)
-        if os.path.exists(local_dm.image_directory):
-            shutil.rmtree(local_dm.image_directory)
-        if os.path.exists(local_dm.embedding_directory):
-            shutil.rmtree(local_dm.embedding_directory)
-        if os.path.exists(local_dm.embedding_img_pg_directory):
-            shutil.rmtree(local_dm.embedding_img_pg_directory)
-        if os.path.exists(local_dm.metadata_directory):
-            shutil.rmtree(local_dm.metadata_directory)
-        os.makedirs(local_dm.data_dir, exist_ok=True)
-
-    if os.path.exists(local_pdf_dir):
-        shutil.rmtree(local_pdf_dir)
-        os.makedirs(local_pdf_dir, exist_ok=True)
 
 
 # overall method that gets the files in batches and runs them through the
@@ -137,6 +50,14 @@ def main():
         "--server_id", type=int, help="The ID of the current server", default=0
     )
     parser.add_argument(
+        "--shard_prefix_length",
+        type=int,
+        default=2,
+        help="PDFs are split into shards by this many leading digest characters "
+        "(32 ** length shards), which are dealt out across servers; each shard is "
+        "checkpointed separately, so --num_servers can change between runs",
+    )
+    parser.add_argument(
         "--do_text_embedding",
         type=str2bool,
         help="Whether to do text embedding",
@@ -163,7 +84,7 @@ def main():
     parser.add_argument(
         "--ocr_type",
         type=str,
-        help="OCR engine type (easyocr, paddleocr, olmocr, ocrmypdf)",
+        help="OCR engine type (easyocr, olmocr, tesseract)",
         default="easyocr",
     )
     parser.add_argument(
@@ -188,21 +109,30 @@ def main():
         "--max_pdfs",
         type=int,
         default=None,
-        help="Stop after this many PDFs (overrides --num_pages_to_process)",
+        help="Stop after this many PDFs (overrides --num_pages_to_process, which "
+        "caps at 1000 PDFs per unit); by default all of this server's shards",
     )
+    parser.add_argument(
+        "--pages_per_batch",
+        type=int,
+        default=15000,
+        help="Pages to OCR, embed and upload together, at least. PDFs are "
+        "downloaded and extracted --batch_size at a time, then regrouped by page "
+        "count, since PDFs range from 1 to over 10,000 pages: whole downloads are "
+        "grouped until they have this many pages. A smaller --batch_size makes "
+        "the page batches closer to this size.",
+    )
+    # No cap unless --num_pages_to_process or --max_pdfs is given.
+    parser.set_defaults(num_pages_to_process=None)
     args = parser.parse_args()
 
     # ---------------------------------------------------------------------------
     project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../"))
-    local_dm = DataModel(os.path.join(project_root, "data", "prod"))
+    work_dir = os.path.join(project_root, "data", "prod")
+    # Anything left from an interrupted run is redone from the shard checkpoints.
+    shutil.rmtree(work_dir, ignore_errors=True)
+    local_dm = DataModel(work_dir)
     remote_dm = DataModel(args.remote_data_dir)
-    local_pdf_dir = os.path.join(local_dm.data_dir, "PDFs")
-    local_checkpoint_path = local_dm.checkpoint_file_path(
-        f"embedding_pipeline_{args.server_id}"
-    )
-    remote_checkpoint_path = remote_dm.checkpoint_file_path(
-        f"embedding_pipeline_{args.server_id}"
-    )
     local_perf_path = local_dm.performance_file_path(
         f"embedding_pipeline_{args.server_id}"
     )
@@ -211,22 +141,11 @@ def main():
     )
 
     os.makedirs(local_dm.data_dir, exist_ok=True)
-    os.makedirs(local_pdf_dir, exist_ok=True)
     os.makedirs(local_dm.checkpoints_directory, exist_ok=True)
     os.makedirs(local_dm.performance_directory, exist_ok=True)
 
-    # ---------------------------------------------------------------------------
-    pipeline_times = {
-        "list": 0,
-        "download": 0,
-        "pdf_to_txt_img_time": 0,
-        "ocr_time": 0,
-        "text_embed_time": 0,
-        "img_embed_time": 0,
-        "upload": 0,
-        "pdfs_processed": 0,
-    }
-    # to keep track of the time it takes for each step in the pipeline
+    # Totals not kept by the pipeline's stages, reported with their times.
+    totals: dict[str, float] = {"download": 0.0, "pdfs_processed": 0}
 
     data_loader = build_data_loader(
         args.backend,
@@ -242,98 +161,122 @@ def main():
         profile_name=args.pdf_profile,
         endpoint_url=args.endpoint_url,
     )
-    remote_pdf_iter = RemoteDirectoryIterator(
-        pdf_data_loader,
-        args.pdf_dir,
-        remote_checkpoint_path=remote_checkpoint_path,
-        local_checkpoint_path=local_checkpoint_path,
-        local_dir=local_pdf_dir,
-        checkpoint_loader=data_loader,
-    )
-
-    _ocr_kwargs: dict = {}
-    if args.do_ocr:
-        if args.ocr_type in ("easyocr", "olmocr"):
-            _ocr_kwargs["languages"] = args.ocr_languages.split(",")
-            _ocr_kwargs["gpu"] = args.ocr_gpu
-        elif args.ocr_type == "paddleocr":
-            _ocr_kwargs["language"] = args.ocr_languages.split(",")[0]
-            _ocr_kwargs["use_gpu"] = args.ocr_gpu
-
-    processor = gs.PDFProcessingPipeline(
-        local_dm.data_dir,
-        args.text_model_type,
-        args.visual_model_type,
-        ocr_type=args.ocr_type if args.do_ocr else None,
-        **_ocr_kwargs,
-    )
+    ocr_kwargs: dict = {}
+    if args.ocr_type in ("easyocr", "olmocr"):
+        ocr_kwargs["languages"] = args.ocr_languages.split(",")
+        ocr_kwargs["gpu"] = args.ocr_gpu
 
     overall_start_time = time.time()
 
-    max_files_to_process = (
-        args.max_pdfs if args.max_pdfs is not None else args.num_pages_to_process * 1000
+    if args.max_pdfs is not None:
+        max_files_to_process = args.max_pdfs
+    elif args.num_pages_to_process is not None:
+        max_files_to_process = args.num_pages_to_process * 1000
+    else:
+        max_files_to_process = math.inf
+    shards = digest_shards(args.shard_prefix_length)[args.server_id :: args.num_servers]
+    run_extraction = (
+        args.do_text_embedding
+        or args.do_img_embedding
+        or args.do_metadata_collection
+        or args.do_ocr
     )
-    files_processed = 0
-    while files_processed < max_files_to_process:
-        print("-" * 93)
-        print("FILES PROCESSED: ", files_processed)
-        print("-" * 93)
-        time_download = time.time()
-        os.makedirs(local_pdf_dir, exist_ok=True)
-        batch_limit = min(args.batch_size, max_files_to_process - files_processed)
-        local_batch = remote_pdf_iter.download_batch(
-            max_keys=batch_limit,
-            filter_fn=lambda key: (
-                key.endswith(".pdf")
-                and (hash(key) % args.num_servers) == args.server_id
-            ),
-        )
-        pipeline_times["download"] += time.time() - time_download
-        if not local_batch:
-            break
-        print("len(local_batch) = ", len(local_batch))
 
-        process_pdfs(
-            local_batch,
-            processor,
-            args.do_text_embedding,
-            args.do_img_embedding,
-            args.do_metadata_collection,
-            args.do_ocr,
-            pipeline_times,
-            data_loader,
-            local_dm,
-            remote_dm,
-        )
+    def downloads():
+        downloaded = 0
+        number = 0
+        for shard in shards:
+            if downloaded >= max_files_to_process:
+                return
+            job_name = f"embedding_pipeline_shard_{shard}"
+            # Threads, not processes: the other stages run in threads, and
+            # forking a multi-threaded process can deadlock the children.
+            pdf_iter = RemoteDirectoryIterator(
+                pdf_data_loader,
+                args.pdf_dir,
+                remote_checkpoint_path=remote_dm.checkpoint_file_path(job_name),
+                local_checkpoint_path=local_dm.checkpoint_file_path(job_name),
+                local_dir=work_dir,
+                use_multiprocessing=False,
+                checkpoint_loader=data_loader,
+                name_prefix=shard,
+            )
+            while downloaded < max_files_to_process:
+                download_dm = DataModel(os.path.join(work_dir, f"download_{number}"))
+                start = time.time()
+                pdf_files = pdf_iter.download_batch(
+                    max_keys=min(args.batch_size, max_files_to_process - downloaded),
+                    filter_fn=lambda key: key.endswith(".pdf"),
+                    local_dir=download_dm.pdf_directory,
+                )
+                totals["download"] += time.time() - start
+                if not pdf_files:
+                    break
+                downloaded += len(pdf_files)
+                logging.info(
+                    f"Download {number}: {len(pdf_files)} PDFs from shard {shard}"
+                )
+                yield Download(
+                    download_dm,
+                    pdf_files,
+                    pdf_iter=pdf_iter,
+                    checkpoint=pdf_iter.checkpoint_state(),
+                )
+                number += 1
 
-        remote_pdf_iter.save_checkpoint()
-        files_processed += len(local_batch)
-
-        # Delete local data to free up space for the next batch
-        cleanup(local_dm, local_pdf_dir)
-
-        # Write pipeline_times to a JSON file
+    def report(batch: PageBatch) -> None:
+        totals["pdfs_processed"] += batch.num_pdfs
+        times = totals | pipeline.times
+        logging.info(f"Pipeline times: {times}")
         with open(local_perf_path, "w") as f:
-            json.dump(pipeline_times, f, indent=2)
-
-        # Upload the performance JSON to S3
+            json.dump(times, f, indent=2)
         data_loader.upload_file(local_perf_path, remote_perf_path)
 
-    remote_pdf_iter.close()
+    # PDFs are downloaded and extracted --batch_size at a time, then regrouped
+    # into batches of pages for the stages whose work goes with the page count.
+    # Each stage has its own thread: while the GPU embeds page batch k, k+1 is
+    # OCR'd (with --do_ocr), the next PDFs are extracted and downloaded, and k-1
+    # is uploaded.
+    stages: list[ProcessingStage] = []
+    if run_extraction:
+        # The PDFs are deleted once extracted, to free the disk: several batches
+        # can wait behind the GPU.
+        stages.append(
+            PDFExtractionStage(
+                os.cpu_count() or 1, render_ocr_pages=args.do_ocr, remove_pdfs=True
+            )
+        )
+    stages.append(PageBatcher(work_dir, args.pages_per_batch))
+    if args.do_ocr:
+        stages.append(OCRProcessingStage(args.ocr_type, **ocr_kwargs))
+    if args.do_text_embedding:
+        stages.append(TextEmbeddingStage(args.text_model_type))
+    if args.do_img_embedding:
+        stages.append(
+            PageImageEmbeddingStage(
+                args.visual_model_type, cpu_count=os.cpu_count() or 1
+            )
+        )
+    stages.append(
+        Upload(
+            data_loader,
+            remote_dm,
+            pages=run_extraction,
+            text_embeddings=args.do_text_embedding,
+            image_embeddings=args.do_img_embedding,
+            on_uploaded=report,
+        )
+    )
+    pipeline = PDFProcessingPipeline(stages)
+    pipeline.run(downloads())
 
     # After all batches are processed, clean up the directories
     if os.path.exists(local_dm.data_dir):
         shutil.rmtree(local_dm.data_dir)
         os.makedirs(local_dm.data_dir, exist_ok=True)
 
-    overall_end_time = time.time()
-    print("TOTAL TIME TO LOAD IS ", (overall_end_time - overall_start_time))
-    print("TOTAL TIME list pdfs:", pipeline_times["list"])
-    print("TOTAL TIME download pdfs:", pipeline_times["download"])
-    print("TOTAL TIME pdf -> txt and img time:", pipeline_times["pdf_to_txt_img_time"])
-    print("TOTAL TIME txt -> embed time:", pipeline_times["text_embed_time"])
-    print("TOTAL TIME img -> embed time:", pipeline_times["img_embed_time"])
-    print("TOTAL TIME uploading data:", pipeline_times["upload"])
+    logging.info(f"Pipeline times: {totals | pipeline.times}")
+    print("TOTAL TIME TO LOAD IS ", (time.time() - overall_start_time))
 
 
 if __name__ == "__main__":

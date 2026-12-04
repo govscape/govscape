@@ -1,111 +1,92 @@
-import logging
-import os
-import time
+import queue
+import threading
+from collections.abc import Iterable, Iterator
 
-from .config import DataModel
-from .processing import (
-    OCRProcessingStage,
-    PageImageEmbeddingStage,
-    PDFExtractionStage,
-    TextEmbeddingStage,
-)
+from .processing.processing_stage import ProcessingStage
+
+_DONE = object()
 
 
 class PDFProcessingPipeline:
-    def __init__(
-        self,
-        data_dir: str,
-        text_model_type: str,
-        visual_model_type: str,
-        ocr_type: str | None = None,
-        **ocr_kwargs,
-    ):
-        self.data_model = DataModel(data_dir)
-        self.cpu_count = os.cpu_count() or 1
-        self.text_model_type = text_model_type
-        self.visual_model_type = visual_model_type
-        self.ocr_type = ocr_type
-        self.ocr_kwargs = ocr_kwargs
+    """Passes batches through stages in order, each stage in its own thread, so
+    stage i works on batch k while stage i + 1 works on batch k - 1.
 
-    def process_pdfs(
-        self,
-        pdf_files: list[str],
-        do_text_embedding: bool,
-        do_img_embedding: bool,
-        do_metadata_collection: bool,
-        do_ocr: bool = False,
-    ):
-        run_extraction = (
-            do_text_embedding or do_img_embedding or do_metadata_collection or do_ocr
-        )
+    Batches are produced by iterating `batches` in its own thread too, and at most
+    `depth` batches wait between neighbouring stages. Each stage gets its batches
+    in order. The first exception stops every stage and is re-raised by run().
+    """
 
-        time1 = time.time()
-        pdfs_successfully_parsed = 0
-        if run_extraction:
-            logging.info("Converting pdfs to txts and page images")
-            pdf_extraction_stage = PDFExtractionStage(
-                data_model=self.data_model,
-                pdf_files=pdf_files,
-                cpu_count=self.cpu_count,
-            )
-            pdf_extraction_stage.validate()
-            pdfs_successfully_parsed = pdf_extraction_stage.run()
-        parsed_summary = (
-            f"PDFs successfully parsed: {pdfs_successfully_parsed} / {len(pdf_files)}"
-        )
-        logging.info(parsed_summary)
+    def __init__(self, stages: list[ProcessingStage], depth: int = 1):
+        self.stages = stages
+        self.depth = depth
 
-        time2 = time.time()
-        if do_ocr and not self.ocr_type:
-            logging.warning("do_ocr=True but no ocr_type set; skipping OCR stage")
-        if do_ocr and self.ocr_type:
-            logging.info(f"Running OCR extraction using {self.ocr_type}")
-            ocr_stage = OCRProcessingStage(
-                data_model=self.data_model,
-                ocr_type=self.ocr_type,
-                **self.ocr_kwargs,
-            )
-            ocr_stage.validate()
-            ocr_stage.run()
-        time3 = time.time()
+    @property
+    def times(self) -> dict[str, float]:
+        """Seconds each stage has spent processing, by stage name."""
+        return {stage.name: stage.seconds for stage in self.stages}
 
-        if do_text_embedding:
-            logging.info("Converting txts to embeddings")
-            text_embedding_stage = TextEmbeddingStage(
-                data_model=self.data_model,
-                model_type=self.text_model_type,
-            )
-            text_embedding_stage.validate()
-            text_embedding_stage.run()
-        time4 = time.time()
+    def run(self, batches: Iterable) -> None:
+        queues: list[queue.Queue] = [
+            queue.Queue(maxsize=self.depth) for _ in self.stages
+        ]
+        stop = threading.Event()
+        errors: list[BaseException] = []
 
-        if do_img_embedding:
-            logging.info("Converting imgs to embeddings")
-            page_image_embedding_stage = PageImageEmbeddingStage(
-                data_model=self.data_model,
-                model_type=self.visual_model_type,
-                cpu_count=self.cpu_count,
-            )
-            page_image_embedding_stage.validate()
-            page_image_embedding_stage.run()
-        time5 = time.time()
+        # put() and get() give up once another thread has failed, so no thread
+        # waits forever on a neighbour that has stopped.
+        def put(q: queue.Queue, item) -> bool:
+            while not stop.is_set():
+                try:
+                    q.put(item, timeout=0.5)
+                    return True
+                except queue.Full:
+                    pass
+            return False
 
-        pdf_to_txt_img_metadata = time2 - time1
-        # Compute ocr_time consistently as the interval between time2 and time3.
-        # If OCR was skipped, time3 == time2 so this will be ~0.0.
-        ocr_time = time3 - time2
-        text_embed_time = time4 - time3
-        img_embed_time = time5 - time4
+        def get(q: queue.Queue):
+            while not stop.is_set():
+                try:
+                    return q.get(timeout=0.5)
+                except queue.Empty:
+                    pass
+            return _DONE
 
-        logging.info(f"pdf -> txt, img, metadata time: {pdf_to_txt_img_metadata}")
-        if do_ocr:
-            logging.info(f"ocr processing time: {ocr_time}")
-        logging.info(f"txt -> embed time: {text_embed_time}")
-        logging.info(f"img per page -> embed time: {img_embed_time}")
+        def fail(error: BaseException) -> None:
+            errors.append(error)
+            stop.set()
 
-        return (
-            pdf_to_txt_img_metadata,
-            ocr_time,
-            text_embed_time,
-            img_embed_time,
-        )
+        def produce() -> None:
+            try:
+                for batch in batches:
+                    if not put(queues[0], batch):
+                        return
+                put(queues[0], _DONE)
+            except BaseException as error:
+                fail(error)
+
+        def inputs(i: int) -> Iterator:
+            while (batch := get(queues[i])) is not _DONE:
+                yield batch
+
+        def work(i: int) -> None:
+            is_last = i + 1 == len(self.stages)
+            try:
+                for result in self.stages[i].process_stream(inputs(i)):
+                    if not is_last and not put(queues[i + 1], result):
+                        return
+                if not is_last:
+                    put(queues[i + 1], _DONE)
+            except BaseException as error:
+                fail(error)
+
+        threads = [threading.Thread(target=produce, name="pipeline-source")]
+        threads += [
+            threading.Thread(target=work, args=(i,), name=f"pipeline-{stage.name}")
+            for i, stage in enumerate(self.stages)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        if errors:
+            raise errors[0]

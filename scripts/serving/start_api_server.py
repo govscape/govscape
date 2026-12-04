@@ -3,8 +3,9 @@ import logging
 import os
 import shlex
 
-import govscape as gs
-from govscape.config import DERIVATIVE_BUCKET, SOURCE_COOP_ENDPOINT
+from govscape import text_embedding_models, visual_embedding_models
+from govscape.config import DERIVATIVE_BUCKET, SOURCE_COOP_ENDPOINT, ServerConfig
+from govscape.server import Server
 from govscape.utils import endpoint_url_arg
 
 logging.basicConfig(
@@ -83,14 +84,8 @@ def _get_arg_parser():
     parser.add_argument(
         "-ki",
         "--keyword_index_type",
-        default="LanceDB",
+        default="Tantivy",
         help="The type of keyword index to use",
-    )
-    parser.add_argument(
-        "--forward_index_type",
-        default="LMDB",
-        choices=["SQLite", "LMDB"],
-        help="The type of forward index stored with each vector index",
     )
     parser.add_argument("-v", "--verbose", action="store_true")
     parser.add_argument("--host", default="0.0.0.0", help="Host to run the server on")
@@ -105,28 +100,28 @@ def _get_arg_parser():
 
 def _build_app_from_args(args):
     if args.text_model == "ST":
-        text_model = gs.ST_TextEmbeddingModel()
+        text_model = text_embedding_models.ST_TextEmbeddingModel()
     elif args.text_model == "BGE":
-        text_model = gs.BGE_TextEmbeddingModel()
+        text_model = text_embedding_models.BGE_TextEmbeddingModel()
     elif args.text_model == "BGESmall":
-        text_model = gs.BGESmall_TextEmbeddingModel()
+        text_model = text_embedding_models.BGESmall_TextEmbeddingModel()
     elif args.text_model == "Qwen3":
-        text_model = gs.Qwen3_TextEmbeddingModel()
+        text_model = text_embedding_models.Qwen3_TextEmbeddingModel()
     elif args.text_model == "Dummy":
-        text_model = gs.Dummy_TextEmbeddingModel()
+        text_model = text_embedding_models.Dummy_TextEmbeddingModel()
     else:
         raise ValueError(f"Unsupported text model: {args.text_model}")
 
     if args.visual_model == "CLIP":
-        visual_model = gs.CLIP_VisualEmbeddingModel()
+        visual_model = visual_embedding_models.CLIP_VisualEmbeddingModel()
     elif args.visual_model == "SigLIP":
-        visual_model = gs.SigLIP_VisualEmbeddingModel()
+        visual_model = visual_embedding_models.SigLIP_VisualEmbeddingModel()
     elif args.visual_model == "Dummy":
-        visual_model = gs.Dummy_VisualEmbeddingModel()
+        visual_model = visual_embedding_models.Dummy_VisualEmbeddingModel()
     else:
         raise ValueError(f"Unsupported visual model: {args.visual_model}")
 
-    server_config = gs.ServerConfig(
+    server_config = ServerConfig(
         args.local_data_directory,
         text_model,
         visual_model,
@@ -134,9 +129,8 @@ def _build_app_from_args(args):
         keyword_index_type=args.keyword_index_type,
         k=args.top_k,
         max_crawl_instances=args.max_crawl_instances,
-        forward_index_type=args.forward_index_type,
     )
-    return gs.Server(server_config)
+    return Server(server_config)
 
 
 def create_app():

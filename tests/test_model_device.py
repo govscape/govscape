@@ -212,10 +212,10 @@ _FORK_SCRIPT = textwrap.dedent(
 
     import torch
 
-    import govscape as gs
+    from govscape import text_embedding_models, visual_embedding_models
 
-    text_model = gs.BGE_TextEmbeddingModel()
-    visual_model = gs.CLIP_VisualEmbeddingModel()
+    text_model = text_embedding_models.BGE_TextEmbeddingModel()
+    visual_model = visual_embedding_models.CLIP_VisualEmbeddingModel()
 
     def encode(query):
         if len(sys.argv) > 1:

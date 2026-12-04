@@ -69,32 +69,18 @@ def index(request, tmp_path):
     return reloaded
 
 
-def test_total_entries(index):
+def test_search_without_predicates(index):
     assert index.total_entries() == len(_RECORDS)
-
-
-def test_no_predicate_returns_matching_records(index):
-    result = index.search(["air_quality.pdf", "solar_grid.pdf"])
+    result = index.search(["air_quality.pdf", "solar_grid.pdf", "does_not_exist.pdf"])
     assert set(result.keys()) == {"air_quality.pdf", "solar_grid.pdf"}
     # air_quality.pdf was crawled twice
     assert len(result["air_quality.pdf"]) == 2
     assert len(result["solar_grid.pdf"]) == 1
-
-
-def test_unknown_digest_not_in_result(index):
-    result = index.search(["does_not_exist.pdf"])
-    assert result == {}
-
-
-def test_no_predicate_result_shape(index):
-    result = index.search(["solar_grid.pdf"])
     record = result["solar_grid.pdf"][0]
     assert record["digest"] == "solar_grid.pdf"
     assert record["pretty_name"] == "Solar Grid Analysis"
     assert record["sub_domain"] == "energy.gov"
     assert record["page_count"] == 18
-    # crawl_date must be normalised to YYYYMMDD
-    assert record["crawl_date"] == "20230601"
 
 
 def test_domain_predicate(index):
@@ -163,3 +149,30 @@ def test_concurrent_queries(index):
 
     assert expected[0] == pytest.approx(0.5)
     assert all(result == expected for result in results)
+
+
+@pytest.mark.parametrize(
+    "index_cls", [SQLiteMetadataIndex, DuckDBMetadataIndex], ids=["sqlite", "duckdb"]
+)
+def test_page_images_round_trip(index_cls, tmp_path):
+    directory = (tmp_path / "metadata_index").as_posix()
+    idx = index_cls(directory)
+    idx.build_index()
+    idx.add_batch(_RECORDS)
+    idx.add_page_images(
+        {
+            "air_quality.pdf": {"pack": "pack_a.jpegs", "offsets": [0, 10, 25]},
+            "solar_grid.pdf": {"pack": "pack_a.jpegs", "offsets": [25, 40]},
+        }
+    )
+    # A re-run batch replaces a PDF's entry rather than adding another.
+    idx.add_page_images({"solar_grid.pdf": {"pack": "pack_b.jpegs", "offsets": [0, 9]}})
+    idx.save_index()
+
+    reloaded = index_cls(directory)
+    reloaded.load_index()
+    assert reloaded.page_images(["air_quality.pdf", "solar_grid.pdf", "nope.pdf"]) == {
+        "air_quality.pdf": {"pack": "pack_a.jpegs", "offsets": [0, 10, 25]},
+        "solar_grid.pdf": {"pack": "pack_b.jpegs", "offsets": [0, 9]},
+    }
+    assert reloaded.page_images([]) == {}

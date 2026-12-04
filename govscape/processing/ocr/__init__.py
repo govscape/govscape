@@ -1,15 +1,6 @@
-"""OCR implementations for text extraction from PDF pages."""
+"""OCR implementations for text extraction from PDF pages.
 
-from .base_ocr import BaseOCR
-from .easyocr_impl import EasyOCRImpl
-from .ocrmypdf_impl import OcrMyPDFImpl
-from .olmocr_impl import OLMOcrImpl
-from .paddleocr_impl import PaddleOCRImpl
-
-__all__ = [
-    "BaseOCR",
-    "EasyOCRImpl",
-    "OLMOcrImpl",
-    "OcrMyPDFImpl",
-    "PaddleOCRImpl",
-]
+Import each engine from its module: each pulls in its own heavy dependencies
+(torch, transformers, easyocr), and an OCR worker should load only the one it
+runs.
+"""

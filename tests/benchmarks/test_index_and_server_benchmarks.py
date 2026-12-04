@@ -20,11 +20,10 @@ import pytest
 
 from govscape.config import DataModel, ServerConfig
 from govscape.indexing import FAISSIndex, SQLiteKeywordIndex, SQLiteMetadataIndex
-from govscape.processing import (
-    PageImageEmbeddingStage,
-    PDFExtractionStage,
-    TextEmbeddingStage,
-)
+from govscape.processing.page_image_embedding_stage import PageImageEmbeddingStage
+from govscape.processing.pdf_extraction_stage import PDFExtractionStage
+from govscape.processing.processing_stage import Batch
+from govscape.processing.text_embedding_stage import TextEmbeddingStage
 from govscape.query import EqualityPredicate, Query
 from govscape.server import Server
 from govscape.text_embedding_models import Dummy_TextEmbeddingModel
@@ -51,13 +50,11 @@ def processed_data_model(sample_pdf_files, tmp_path_factory) -> DataModel:
     below."""
     data_dir = tmp_path_factory.mktemp("index_server_benchmarks_source")
     data_model = DataModel(data_dir.as_posix())
-    PDFExtractionStage(
-        data_model=data_model, pdf_files=sample_pdf_files, cpu_count=CPU_COUNT
-    ).run()
-    TextEmbeddingStage(data_model=data_model, model_type="Dummy").run()
-    PageImageEmbeddingStage(
-        data_model=data_model, model_type="Dummy", cpu_count=CPU_COUNT
-    ).run()
+    PDFExtractionStage(cpu_count=CPU_COUNT).process(Batch(data_model, sample_pdf_files))
+    TextEmbeddingStage(model_type="Dummy").process(Batch(data_model))
+    PageImageEmbeddingStage(model_type="Dummy", cpu_count=CPU_COUNT).process(
+        Batch(data_model)
+    )
     return data_model
 
 

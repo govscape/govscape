@@ -12,12 +12,14 @@ from pathlib import Path
 
 from govscape.config import DataModel
 from govscape.pdf_processing_pipeline import PDFProcessingPipeline
-from govscape.processing import (
-    PageImageEmbeddingStage,
+from govscape.processing.page_image_embedding_stage import PageImageEmbeddingStage
+from govscape.processing.pdf_extraction_stage import (
     PDFExtractionStage,
-    TextEmbeddingStage,
+    _convert_single_pdf,
+    extracted_pdfs,
 )
-from govscape.processing.pdf_extraction_stage import _convert_single_pdf
+from govscape.processing.processing_stage import Batch
+from govscape.processing.text_embedding_stage import TextEmbeddingStage
 
 from .conftest import _timed_stage
 
@@ -48,10 +50,10 @@ def test_pdf_extraction_benchmark(benchmark, sample_pdf_files, tmp_path: Path):
 
     def run():
         data_model = _fresh_data_model(tmp_path)
-        stage = PDFExtractionStage(
-            data_model=data_model, pdf_files=sample_pdf_files, cpu_count=CPU_COUNT
+        PDFExtractionStage(cpu_count=CPU_COUNT).process(
+            Batch(data_model, sample_pdf_files)
         )
-        parsed_count = stage.run()
+        parsed_count = len(extracted_pdfs(data_model))
         shutil.rmtree(data_model.data_dir, ignore_errors=True)
         return parsed_count
 
@@ -69,17 +71,15 @@ def test_end_to_end_pipeline_benchmark(benchmark, sample_pdf_files, tmp_path: Pa
     def run():
         data_model = _fresh_data_model(tmp_path)
         pipeline = PDFProcessingPipeline(
-            data_model.data_dir, text_model_type="ST", visual_model_type="CLIP"
+            [
+                PDFExtractionStage(cpu_count=CPU_COUNT),
+                TextEmbeddingStage(model_type="ST"),
+                PageImageEmbeddingStage(model_type="CLIP", cpu_count=CPU_COUNT),
+            ]
         )
-        timings = pipeline.process_pdfs(
-            sample_pdf_files,
-            do_text_embedding=True,
-            do_img_embedding=True,
-            do_metadata_collection=True,
-            do_ocr=False,
-        )
+        pipeline.run([Batch(data_model, sample_pdf_files)])
         shutil.rmtree(data_model.data_dir, ignore_errors=True)
-        return timings
+        return pipeline.times
 
     timings = benchmark.pedantic(
         lambda: _timed_stage("end-to-end pipeline", run),
@@ -87,7 +87,7 @@ def test_end_to_end_pipeline_benchmark(benchmark, sample_pdf_files, tmp_path: Pa
         warmup_rounds=0,
         iterations=1,
     )
-    assert len(timings) == 4
+    assert len(timings) == 3
 
 
 def test_text_embedding_benchmark(benchmark, sample_pdf_files, tmp_path_factory):
@@ -97,17 +97,19 @@ def test_text_embedding_benchmark(benchmark, sample_pdf_files, tmp_path_factory)
     data_model = DataModel(data_dir.as_posix())
     _timed_stage(
         "extraction setup (not benchmarked)",
-        PDFExtractionStage(
-            data_model=data_model, pdf_files=sample_pdf_files, cpu_count=CPU_COUNT
-        ).run,
+        lambda: PDFExtractionStage(cpu_count=CPU_COUNT).process(
+            Batch(data_model, sample_pdf_files)
+        ),
     )
     stage = _timed_stage(
         "loading ST text embedding model (not benchmarked; may download weights)",
-        lambda: TextEmbeddingStage(data_model=data_model, model_type="ST"),
+        lambda: TextEmbeddingStage(model_type="ST"),
     )
 
     benchmark.pedantic(
-        lambda: _timed_stage("text embedding", stage.run),
+        lambda: _timed_stage(
+            "text embedding", lambda: stage.process(Batch(data_model))
+        ),
         rounds=1,
         warmup_rounds=0,
         iterations=1,
@@ -121,19 +123,19 @@ def test_image_embedding_benchmark(benchmark, sample_pdf_files, tmp_path_factory
     data_model = DataModel(data_dir.as_posix())
     _timed_stage(
         "extraction setup (not benchmarked)",
-        PDFExtractionStage(
-            data_model=data_model, pdf_files=sample_pdf_files, cpu_count=CPU_COUNT
-        ).run,
+        lambda: PDFExtractionStage(cpu_count=CPU_COUNT).process(
+            Batch(data_model, sample_pdf_files)
+        ),
     )
     stage = _timed_stage(
         "loading CLIP visual embedding model (not benchmarked; may download weights)",
-        lambda: PageImageEmbeddingStage(
-            data_model=data_model, model_type="CLIP", cpu_count=CPU_COUNT
-        ),
+        lambda: PageImageEmbeddingStage(model_type="CLIP", cpu_count=CPU_COUNT),
     )
 
     benchmark.pedantic(
-        lambda: _timed_stage("image embedding", stage.run),
+        lambda: _timed_stage(
+            "image embedding", lambda: stage.process(Batch(data_model))
+        ),
         rounds=1,
         warmup_rounds=0,
         iterations=1,

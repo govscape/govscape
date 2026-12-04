@@ -22,7 +22,8 @@ import numpy as np
 
 from govscape.config import DataModel, ServerConfig
 from govscape.indexing import FAISSIndex, SQLiteKeywordIndex, SQLiteMetadataIndex
-from govscape.processing import PDFExtractionStage
+from govscape.processing.pdf_extraction_stage import PDFExtractionStage
+from govscape.processing.processing_stage import Batch
 from govscape.query import EqualityPredicate, Query
 from govscape.server import Server
 from tests.benchmarks.conftest import (
@@ -136,9 +137,7 @@ def extracted_data_model(
     """Run real PDF extraction (text, images, per-PDF metadata) once."""
     data_dir = tmp_path_factory.mktemp("index_server_regressions")
     data_model = DataModel(data_dir.as_posix())
-    PDFExtractionStage(
-        data_model=data_model, pdf_files=sample_pdf_files, cpu_count=CPU_COUNT
-    ).run()
+    PDFExtractionStage(cpu_count=CPU_COUNT).process(Batch(data_model, sample_pdf_files))
     return data_model
 
 

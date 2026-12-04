@@ -27,19 +27,16 @@ from pathlib import Path
 import numpy as np
 
 from govscape.config import DataModel
-from govscape.processing.ocr import (
-    EasyOCRImpl,
-    OcrMyPDFImpl,
-    OLMOcrImpl,
-    PaddleOCRImpl,
-)
+from govscape.processing.ocr.easyocr_impl import EasyOCRImpl
+from govscape.processing.ocr.olmocr_impl import OLMOcrImpl
+from govscape.processing.ocr.tesseract_impl import TesseractImpl
 from govscape.processing.pdf_extraction_stage import PDFExtractionStage
+from govscape.processing.processing_stage import Batch
 
 ENGINE_CLASSES = {
     "easyocr": EasyOCRImpl,
-    "paddleocr": PaddleOCRImpl,
     "olmocr": OLMOcrImpl,
-    "ocrmypdf": OcrMyPDFImpl,
+    "tesseract": TesseractImpl,
 }
 
 
@@ -72,13 +69,8 @@ def prepare_images(
         data_model.image_directory
     ):
         print(f"Extracting page images from {len(pdf_files)} PDFs into {work_dir} ...")
-        stage = PDFExtractionStage(
-            data_model=data_model,
-            pdf_files=pdf_files,
-            cpu_count=os.cpu_count() or 1,
-        )
-        stage.validate()
-        stage.run()
+        stage = PDFExtractionStage(cpu_count=os.cpu_count() or 1)
+        stage.process(Batch(data_model, pdf_files))
     else:
         print(f"Reusing cached page images in {work_dir}")
 
@@ -191,9 +183,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Comma-separated recognition batch sizes to sweep for easyocr.",
     )
     parser.add_argument(
-        "--ocrmypdf-workers",
+        "--tesseract-workers",
         default="1,8",
-        help="Comma-separated concurrency levels to sweep for ocrmypdf.",
+        help="Comma-separated concurrency levels to sweep for tesseract.",
     )
     return parser.parse_args(argv)
 
@@ -201,10 +193,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
 
-    # PaddleOCR expects BGR (OpenCV native); the others expect RGB.
-    to_rgb = args.engine != "paddleocr"
     images = prepare_images(
-        args.pdf_dir, args.work_dir, args.num_pdfs, args.max_pages, to_rgb
+        args.pdf_dir, args.work_dir, args.num_pdfs, args.max_pages, to_rgb=True
     )
 
     if args.engine == "easyocr":
@@ -212,13 +202,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             (f"easyocr bs={bs}", {"gpu": args.gpu, "batch_size": int(bs)})
             for bs in args.easyocr_batch_sizes.split(",")
         ]
-    elif args.engine == "ocrmypdf":
+    elif args.engine == "tesseract":
         configs = [
-            (f"ocrmypdf workers={w}", {"max_workers": int(w)})
-            for w in args.ocrmypdf_workers.split(",")
+            (f"tesseract workers={w}", {"max_workers": int(w)})
+            for w in args.tesseract_workers.split(",")
         ]
-    elif args.engine == "paddleocr":
-        configs = [("paddleocr", {"use_gpu": args.gpu})]
     else:
         configs = [(args.engine, {})]
 
