@@ -139,10 +139,14 @@ class CLIP_VisualEmbeddingModel(LazyDeviceModel, VisualEmbeddingModel):
     # large its pages are; 256 full-size scans would take over 10 GB.
     IMAGE_BATCH_SIZE = 256
     IMAGE_BATCH_PIXELS = 128_000_000
+    # Images with a longer side are first shrunk to it by area averaging: shrinking
+    # a large-format page to the model's size in one antialiased resize can need
+    # more GPU shared memory than the kernel has. Ordinary 72 dpi pages are smaller.
+    MAX_IMAGE_SIDE = 1024
 
     def encode_images(self, jpg_paths):
         """Embed page images, one row per path, in order; images that can't be
-        read or decoded get a zero vector.
+        read, decoded or embedded get a zero vector.
 
         The JPEGs are decoded (nvJPEG), resized and normalized on the model's
         device, so on a GPU the CPU only reads the files.
@@ -151,25 +155,65 @@ class CLIP_VisualEmbeddingModel(LazyDeviceModel, VisualEmbeddingModel):
         failed = 0
         for batch in self._image_batches(jpg_paths):
             rows, images = self._decode_images([jpg_paths[i] for i in batch])
+            images = [self._shrink(image) for image in images]
+            try:
+                features = self._embed(images)
+            except torch.OutOfMemoryError:
+                raise
+            except RuntimeError:
+                # Embed them one at a time, so that one image the GPU kernels
+                # can't handle doesn't fail the others.
+                logging.exception(
+                    "Embedding %d images failed; retrying singly", len(images)
+                )
+                singles = []
+                for row, image in zip(rows, images, strict=True):
+                    try:
+                        singles.append((row, self._embed([image])))
+                    except torch.OutOfMemoryError:
+                        raise
+                    except RuntimeError:
+                        pass
+                rows = [row for row, _ in singles]
+                features = torch.cat([f for _, f in singles]) if singles else None
             failed += len(batch) - len(rows)
-            if not images:
-                continue
-            pixels = self.processor.image_processor(
-                images=images, return_tensors="pt", device=self.device
-            )["pixel_values"]
-            with torch.no_grad():
-                features = self.model.get_image_features(
-                    pixel_values=pixels.to(self.device, self.model.dtype)
-                ).pooler_output.float()
-                features = features / features.norm(dim=-1, keepdim=True)
-            embeddings[[batch[row] for row in rows]] = features.float().cpu().numpy()
+            if features is not None:
+                embeddings[[batch[row] for row in rows]] = features.cpu().numpy()
         if failed:
             logging.warning(
-                "%d of %d images failed to load; using zero embeddings for them",
+                "%d of %d images failed to load or embed; using zero embeddings "
+                "for them",
                 failed,
                 len(jpg_paths),
             )
         return embeddings
+
+    def _shrink(self, image):
+        """image (a CxHxW uint8 tensor), shrunk to at most MAX_IMAGE_SIDE pixels
+        on its longer side."""
+        height, width = image.shape[-2:]
+        scale = self.MAX_IMAGE_SIDE / max(height, width)
+        if scale >= 1:
+            return image
+        size = (max(1, round(height * scale)), max(1, round(width * scale)))
+        shrunk = torch.nn.functional.interpolate(
+            image[None].float(), size=size, mode="area"
+        )[0]
+        return shrunk.round().clamp(0, 255).to(torch.uint8)
+
+    def _embed(self, images):
+        """Unit-norm float32 embeddings of decoded images, on the model's device;
+        None if there are none."""
+        if not images:
+            return None
+        pixels = self.processor.image_processor(
+            images=images, return_tensors="pt", device=self.device
+        )["pixel_values"]
+        with torch.no_grad():
+            features = self.model.get_image_features(
+                pixel_values=pixels.to(self.device, self.model.dtype)
+            ).pooler_output.float()
+        return features / features.norm(dim=-1, keepdim=True)
 
     def _image_batches(self, jpg_paths):
         """Split the indices of jpg_paths into consecutive batches of at most
