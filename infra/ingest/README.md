@@ -49,12 +49,13 @@ redone.
 
 Set `vllm_image` (e.g. `vllm/vllm-openai:v0.34.0`) and pass
 `--text_model_type Qwen3vLLM` in `pipeline_args`. Before each attempt the worker
-starts `vllm serve Qwen/Qwen3-Embedding-0.6B --runner pooling --max-model-len 2048`
+starts `vllm serve Qwen/Qwen3-Embedding-0.6B --runner pooling --max-model-len 8192`
 in its own container and waits until it's healthy. The pipeline container then
-sends page text to it over a private Docker network (`VLLM_URL`). vLLM
-tokenizes and truncates each page to its first 2,048 tokens. On a g7.2xlarge
-this embedded about 3× as many pages per second as running Qwen3 inside the
-pipeline, with effectively identical embeddings.
+tokenizes each page, keeping its first 8,191 tokens and the end-of-text token
+that Qwen3's pooling reads, and sends the token ids to it over a private Docker
+network (`VLLM_URL`). On a g7.2xlarge this embedded about 3× as many pages per
+second as running Qwen3 inside the pipeline, with effectively identical
+embeddings.
 
 The vLLM server starts first and takes `vllm_gpu_memory_utilization` of the GPU's
 memory (default 0.5). The pipeline's image models use the rest. `vllm_extra_args`

@@ -9,6 +9,7 @@ import numpy as np
 import requests
 import torch
 from sentence_transformers import SentenceTransformer
+from transformers import AutoTokenizer
 
 from .model_device import LazyDeviceModel
 
@@ -161,15 +162,26 @@ class Qwen3_TextEmbeddingModel(_SentenceTransformerModel):
 
 class Qwen3VLLM_TextEmbeddingModel(TextEmbeddingModel):
     """Qwen3-Embedding-0.6B served by a separate vLLM server at $VLLM_URL, e.g.
-    `vllm serve Qwen/Qwen3-Embedding-0.6B --runner pooling --max-model-len 2048`.
+    `vllm serve Qwen/Qwen3-Embedding-0.6B --runner pooling --max-model-len 8192`.
 
-    Texts go to its OpenAI-compatible embeddings API; vLLM tokenizes, truncates
-    and batches them, and returns normalized embeddings.
+    Texts are tokenized and truncated here, the same way Qwen3_TextEmbeddingModel
+    does but to MAX_TOKENS, and the token ids go to its OpenAI-compatible
+    embeddings API, which
+    batches them and returns normalized embeddings. Letting vLLM truncate would
+    cut the end-of-text token that Qwen3's last-token pooling reads, leaving long
+    pages with embeddings of an arbitrary mid-text token.
     """
 
     SERVED_REMOTELY = True
     MODEL = "Qwen/Qwen3-Embedding-0.6B"
     QUERY_PREFIX = Qwen3_TextEmbeddingModel.QUERY_PREFIX
+    # Must equal the server's --max-model-len. vLLM batches by tokens, so unlike
+    # Qwen3_TextEmbeddingModel the few long pages don't slow the rest; 8192 keeps
+    # 96% of the pages over 2048 tokens whole (Qwen3 accepts 32k).
+    MAX_TOKENS = 8192
+    # Tokenizing a multi-MB page takes seconds, so texts are first cut to a prefix
+    # far longer than MAX_TOKENS tokens normally span.
+    PREFIX_CHARS = MAX_TOKENS * 32
     # Requests run concurrently so vLLM's scheduler always has work queued.
     TEXTS_PER_REQUEST = 64
     CONCURRENT_REQUESTS = 8
@@ -181,21 +193,37 @@ class Qwen3VLLM_TextEmbeddingModel(TextEmbeddingModel):
             "/"
         )
         self._ready = False
+        self._tokenizer = None
 
     @property
     def d(self):
         return 1024
 
-    def _embed(self, texts):
+    def _token_ids(self, texts):
+        if self._tokenizer is None:
+            self._tokenizer = AutoTokenizer.from_pretrained(self.MODEL)
+
+        # Keeps the first MAX_TOKENS - 1 tokens and appends the end-of-text token.
+        def tokenize(texts):
+            return self._tokenizer(texts, truncation=True, max_length=self.MAX_TOKENS)[
+                "input_ids"
+            ]
+
+        ids = tokenize([text[: self.PREFIX_CHARS] for text in texts])
+        short = [
+            i
+            for i, text in enumerate(texts)
+            if len(text) > self.PREFIX_CHARS and len(ids[i]) < self.MAX_TOKENS
+        ]
+        if short:
+            for i, full in zip(short, tokenize([texts[i] for i in short]), strict=True):
+                ids[i] = full
+        return ids
+
+    def _embed(self, token_ids):
         response = requests.post(
             f"{self.url}/v1/embeddings",
-            json={
-                "model": self.MODEL,
-                "input": texts,
-                # Truncate to the server's --max-model-len, keeping each text's start.
-                "truncate_prompt_tokens": -1,
-                "truncation_side": "right",
-            },
+            json={"model": self.MODEL, "input": token_ids},
             timeout=600,
         )
         response.raise_for_status()
@@ -222,9 +250,10 @@ class Qwen3VLLM_TextEmbeddingModel(TextEmbeddingModel):
                     raise TimeoutError(f"vLLM server at {self.url} isn't ready")
                 time.sleep(5)
             self._ready = True
+        token_ids = self._token_ids(texts)
         chunks = [
-            texts[i : i + self.TEXTS_PER_REQUEST]
-            for i in range(0, len(texts), self.TEXTS_PER_REQUEST)
+            token_ids[i : i + self.TEXTS_PER_REQUEST]
+            for i in range(0, len(token_ids), self.TEXTS_PER_REQUEST)
         ]
         with ThreadPoolExecutor(self.CONCURRENT_REQUESTS) as executor:
             return np.concatenate(list(executor.map(self._embed, chunks)))
