@@ -1,8 +1,12 @@
+import errno
 import json
 import logging
 import os
+import queue
 import shutil
+from collections.abc import Callable
 from multiprocessing import get_context
+from typing import Any
 
 import pypdfium2
 
@@ -13,6 +17,13 @@ from .processing_stage import Batch, ProcessingStage
 # Long PDFs are extracted in tasks of this many pages, so one 10,000-page PDF
 # doesn't keep a single process busy while the others sit idle.
 PAGES_PER_TASK = 100
+
+# Once no task has finished for this long, the tasks still running are given up
+# on, and their PDFs are treated as unparseable: a page with enormous vector
+# content can take pdfium hours to render, and it would hold up the whole batch.
+STALL_SECONDS = 600
+
+DISK_FULL_ERRNOS = (errno.ENOSPC, errno.EDQUOT)
 
 
 def extracted_pdfs(data_model: DataModel) -> list[tuple[str, int]]:
@@ -87,21 +98,89 @@ def _convert_pages(
                 ocr_image = page.render(scale=scale, grayscale=True).to_pil()
         except Exception:
             return False
-        # Errors while writing (e.g. a full disk) aren't the PDF's fault, so they
-        # propagate and fail the batch instead.
-        if page_text:
-            with open(
-                data_model.txt_page_path(pdf_name, page_num), "w", encoding="utf-8"
-            ) as text_file:
-                text_file.write(page_text)
-        image.save(data_model.img_page_path(pdf_name, page_num), format="JPEG")
-        if ocr_image is not None:
-            ocr_path = data_model.ocr_img_page_path(pdf_name, page_num)
-            os.makedirs(os.path.dirname(ocr_path), exist_ok=True)
-            # PNG: JPEG artifacts around glyphs cost OCR accuracy. The render is
-            # read once and deleted, so favour fast compression over small files.
-            ocr_image.save(ocr_path, format="PNG", compress_level=1)
+        # A full disk isn't the PDF's fault, so it fails the batch; any other error
+        # while writing (e.g. a page too large for JPEG) fails just the PDF.
+        try:
+            if page_text:
+                with open(
+                    data_model.txt_page_path(pdf_name, page_num), "w", encoding="utf-8"
+                ) as text_file:
+                    text_file.write(page_text)
+            image.save(data_model.img_page_path(pdf_name, page_num), format="JPEG")
+            if ocr_image is not None:
+                ocr_path = data_model.ocr_img_page_path(pdf_name, page_num)
+                os.makedirs(os.path.dirname(ocr_path), exist_ok=True)
+                # PNG: JPEG artifacts around glyphs cost OCR accuracy. The render
+                # is read once and deleted, so favour fast compression over size.
+                ocr_image.save(ocr_path, format="PNG", compress_level=1)
+        except OSError as error:
+            if error.errno in DISK_FULL_ERRNOS:
+                raise
+            return False
+        except Exception:
+            return False
     return True
+
+
+def _work(func: Callable, tasks, finished) -> None:
+    for i, args in iter(tasks.get, None):
+        try:
+            finished.put((i, True, func(*args)))
+        except BaseException as error:
+            finished.put((i, False, error))
+
+
+def _run_tasks(
+    func: Callable,
+    args: list[tuple],
+    processes: int,
+    abandoned: Any,
+    stall_seconds: float = STALL_SECONDS,
+) -> list:
+    """[func(*a) for a in args], run by spawned processes in order. If no task
+    finishes for stall_seconds, the processes are killed and the unfinished tasks'
+    results are `abandoned`; an exception in a task is raised here.
+
+    (multiprocessing.Pool can't do this: killing its processes can leave one
+    holding the lock on its task queue, and Pool.terminate() then waits forever.)
+    """
+    ctx = get_context("spawn")
+    tasks, finished = ctx.Queue(), ctx.Queue()
+    for task in enumerate(args):
+        tasks.put(task)
+    for _ in range(processes):
+        tasks.put(None)
+    workers = [
+        ctx.Process(target=_work, args=(func, tasks, finished), daemon=True)
+        for _ in range(processes)
+    ]
+    for worker in workers:
+        worker.start()
+    results = [abandoned] * len(args)
+    done = 0
+    try:
+        while done < len(args):
+            i, ok, result = finished.get(timeout=stall_seconds)
+            if not ok:
+                raise result
+            results[i] = result
+            done += 1
+    except queue.Empty:
+        logging.warning(
+            f"Gave up on {len(args) - done} task(s) after {stall_seconds} s "
+            "without any task finishing"
+        )
+    finally:
+        if done < len(args):  # Stalled, or a task raised.
+            # Killed outright: some native libs' SIGTERM handlers can deadlock.
+            for worker in workers:
+                worker.kill()
+            # The queue's feeder thread can't flush to dead readers; don't wait
+            # for it at exit.
+            tasks.cancel_join_thread()
+        for worker in workers:
+            worker.join()
+    return results
 
 
 def _convert_single_pdf(data_model, pdf_file, render_ocr_pages=False):
@@ -150,21 +229,22 @@ class PDFExtractionStage(ProcessingStage):
                 end_page = min(first_page + PAGES_PER_TASK, num_pages)
                 tasks.append((pdf_file, first_page, end_page))
 
-        ctx = get_context("spawn")
-        with ctx.Pool(processes=self.cpu_count) as pool:
-            results = pool.starmap(
-                _convert_pages,
-                [
-                    (data_model, pdf_file, first, end, self.render_ocr_pages)
-                    for pdf_file, first, end in tasks
-                ],
-                chunksize=1,
-            )
-            # Let workers exit on their own: Pool.__exit__ terminates them, and some
-            # native libs' SIGTERM handlers can deadlock.
-            pool.close()
-            pool.join()
-
+        results = _run_tasks(
+            _convert_pages,
+            [
+                (data_model, pdf_file, first, end, self.render_ocr_pages)
+                for pdf_file, first, end in tasks
+            ],
+            self.cpu_count,
+            abandoned=None,
+        )
+        given_up = {
+            pdf_file
+            for (pdf_file, _, _), ok in zip(tasks, results, strict=True)
+            if ok is None
+        }
+        for pdf_file in sorted(given_up):
+            logging.warning(f"Gave up on extracting {pdf_file}")
         failed = {
             pdf_file
             for (pdf_file, _, _), ok in zip(tasks, results, strict=True)

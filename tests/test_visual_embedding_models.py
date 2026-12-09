@@ -13,7 +13,12 @@ from govscape.visual_embedding_models import (
 
 class FakeImageProcessor:
     def __call__(self, images, return_tensors, device):
-        return {"pixel_values": torch.stack([image.float() for image in images])}
+        # Like the real processor, it takes images of any size; it averages each.
+        return {
+            "pixel_values": torch.stack(
+                [image.float().mean(dim=(1, 2), keepdim=True) for image in images]
+            )
+        }
 
 
 class FakeModel:
@@ -61,3 +66,62 @@ def test_encode_images_all_failed(tmp_path: Path) -> None:
 
     assert embeddings.shape == (1, 512)
     assert not embeddings.any()
+
+
+def test_image_batches_are_bounded_by_count_and_pixels(tmp_path: Path) -> None:
+    model = _fake_clip()
+    model.IMAGE_BATCH_SIZE = 3
+    model.IMAGE_BATCH_PIXELS = 100
+    small = _image(tmp_path / "small.jpeg", (255, 0, 0))  # 16 pixels
+    large = str(tmp_path / "large.jpeg")
+    Image.new("RGB", (8, 8), (0, 0, 255)).save(large)  # 64 pixels
+    huge = str(tmp_path / "huge.jpeg")
+    Image.new("RGB", (20, 20), (0, 255, 0)).save(huge)  # 400 pixels
+    missing = str(tmp_path / "missing.jpeg")
+    paths = [small, small, small, small, large, large, huge, small, missing, small]
+
+    batches = list(model._image_batches(paths))
+
+    # At most 3 images, and at most 100 pixels unless one image is larger; an
+    # unreadable image is a batch of its own.
+    assert batches == [[0, 1, 2], [3, 4], [5], [6], [7], [8], [9]]
+    embeddings = model.encode_images(paths)
+    assert np.allclose(embeddings[[0, 1, 2, 3, 7, 9]], embeddings[0])
+    assert np.allclose(embeddings[4], embeddings[5])
+    assert not embeddings[8].any()
+
+
+def test_large_images_are_shrunk_before_preprocessing() -> None:
+    model = _fake_clip()
+    model.MAX_IMAGE_SIDE = 10
+    tall = torch.full((3, 40, 5), 200, dtype=torch.uint8)
+
+    shrunk = model._shrink(tall)
+
+    assert shrunk.shape == (3, 10, 1) and shrunk.dtype == torch.uint8
+    assert (shrunk == 200).all()
+    small = torch.zeros((3, 8, 8), dtype=torch.uint8)
+    assert model._shrink(small) is small
+
+
+class PickyImageProcessor(FakeImageProcessor):
+    """Fails on any batch holding an 8x8 image, like a GPU kernel that can't
+    resize one particular image."""
+
+    def __call__(self, images, return_tensors, device):
+        if any(image.shape[-1] == 8 for image in images):
+            raise RuntimeError("Too much shared memory required")
+        return super().__call__(images, return_tensors, device)
+
+
+def test_a_batch_that_fails_is_embedded_one_image_at_a_time(tmp_path: Path) -> None:
+    model = _fake_clip()
+    model.processor = SimpleNamespace(image_processor=PickyImageProcessor())
+    red = _image(tmp_path / "red.jpeg", (255, 0, 0))
+    bad = str(tmp_path / "bad.jpeg")
+    Image.new("RGB", (8, 8), (0, 0, 255)).save(bad)
+
+    embeddings = model.encode_images([red, bad, red])
+
+    assert embeddings[[0, 2]].any(axis=1).all()
+    assert not embeddings[1].any()

@@ -19,7 +19,7 @@ variable "app_image" {
 }
 
 variable "instance_type" {
-  description = "Instance type with one GPU; the pipeline uses one GPU and all of the instance's CPUs"
+  description = "GPU instance type; the pipeline uses the first GPU and all of the instance's CPUs, and vLLM can use every GPU (vllm_extra_args = \"--data-parallel-size <GPUs>\")"
   type        = string
   default     = "g6.2xlarge"
 }
