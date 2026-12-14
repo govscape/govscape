@@ -44,6 +44,11 @@ not terminated, so its root volume and logs remain until `tofu destroy`.
 redone.
 - **Logs:** CloudWatch log group `/govscape/ingest`, with one stream per worker
   (`server-<id>`), plus `server-<id>-vllm` when vLLM is on.
+- **Memory:** by default the pipeline runs one PDF-extraction and one OCR worker
+  process per CPU. A batch that runs the instance out of memory fails the same way
+  on every retry, so the worker powers off after 5 attempts. AWS treats that as a
+  user stop and doesn't start it again. Pass `--num_workers` in `pipeline_args`
+  (e.g. three quarters of the CPUs) to leave more headroom.
 
 ## Qwen3 text embeddings with vLLM
 
