@@ -100,6 +100,13 @@ def main():
         default=False,
     )
     parser.add_argument(
+        "--num_workers",
+        type=int,
+        default=None,
+        help="Worker processes for PDF extraction and OCR, and threads for "
+        "preparing page images; by default one per CPU. Fewer use less memory.",
+    )
+    parser.add_argument(
         "--pdf_dir",
         type=str,
         default=PDF_ARCHIVE_PDF_DIR,
@@ -165,6 +172,8 @@ def main():
     if args.ocr_type in ("easyocr", "olmocr"):
         ocr_kwargs["languages"] = args.ocr_languages.split(",")
         ocr_kwargs["gpu"] = args.ocr_gpu
+
+    num_workers = args.num_workers or os.cpu_count() or 1
 
     overall_start_time = time.time()
 
@@ -243,19 +252,21 @@ def main():
         # can wait behind the GPU.
         stages.append(
             PDFExtractionStage(
-                os.cpu_count() or 1, render_ocr_pages=args.do_ocr, remove_pdfs=True
+                num_workers, render_ocr_pages=args.do_ocr, remove_pdfs=True
             )
         )
     stages.append(PageBatcher(work_dir, args.pages_per_batch))
     if args.do_ocr:
-        stages.append(OCRProcessingStage(args.ocr_type, **ocr_kwargs))
+        stages.append(
+            OCRProcessingStage(
+                args.ocr_type, num_processes=args.num_workers, **ocr_kwargs
+            )
+        )
     if args.do_text_embedding:
         stages.append(TextEmbeddingStage(args.text_model_type))
     if args.do_img_embedding:
         stages.append(
-            PageImageEmbeddingStage(
-                args.visual_model_type, cpu_count=os.cpu_count() or 1
-            )
+            PageImageEmbeddingStage(args.visual_model_type, cpu_count=num_workers)
         )
     stages.append(
         Upload(
