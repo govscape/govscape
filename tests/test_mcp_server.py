@@ -170,3 +170,89 @@ def test_search_pages_raises_on_search_api_errors(monkeypatch: pytest.MonkeyPatc
 
     with pytest.raises(UnexpectedToolError):
         asyncio.run(server.call_tool("search_pages", {"query": "wildfire smoke"}))
+
+
+def test_get_pdf_requests_the_pages_endpoint_with_an_encoded_pdf_id(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    captured = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["url"] = str(request.url)
+        return httpx.Response(
+            200,
+            json={
+                "images": [],
+                "page_image_ranges": [],
+                "crawl_url": "",
+                "crawl_date": "",
+                "sub_domain": "",
+                "has_more_crawls": False,
+                "crawl_instances": [],
+            },
+        )
+
+    _mock_client(monkeypatch, handler)
+    server = create_server("http://example.test/api")
+
+    asyncio.run(server.call_tool("get_pdf", {"pdf": "some/digest"}))
+
+    assert captured["url"] == "http://example.test/api/pages/some%2Fdigest"
+
+
+def test_get_pdf_reshapes_the_response_for_the_assistant(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "images": ["/img/abc123_0.jpeg", "/img/abc123_1.jpeg"],
+                "page_image_ranges": [],
+                "crawl_url": "https://epa.gov/doc.pdf",
+                "crawl_date": "2024-01-01",
+                "sub_domain": "epa.gov",
+                "has_more_crawls": False,
+                "crawl_instances": [
+                    {
+                        "crawl_url": "https://epa.gov/doc.pdf",
+                        "crawl_date": "2024-01-01",
+                        "sub_domain": "epa.gov",
+                    }
+                ],
+            },
+        )
+
+    _mock_client(monkeypatch, handler)
+    server = create_server("http://example.test/api")
+
+    result = asyncio.run(server.call_tool("get_pdf", {"pdf": "abc123"}))
+
+    assert isinstance(result, CallToolResult)
+    assert result.is_error is False
+    assert result.structured_content == {
+        "pdf": "abc123",
+        "page_count": 2,
+        "crawl_url": "https://epa.gov/doc.pdf",
+        "crawl_date": "2024-01-01",
+        "sub_domain": "epa.gov",
+        "has_more_crawls": False,
+        "crawl_instances": [
+            {
+                "crawl_url": "https://epa.gov/doc.pdf",
+                "crawl_date": "2024-01-01",
+                "sub_domain": "epa.gov",
+            }
+        ],
+    }
+
+
+def test_get_pdf_raises_on_pages_api_errors(monkeypatch: pytest.MonkeyPatch):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(500, json={"status": "error", "message": "boom"})
+
+    _mock_client(monkeypatch, handler)
+    server = create_server("http://example.test/api")
+
+    with pytest.raises(UnexpectedToolError):
+        asyncio.run(server.call_tool("get_pdf", {"pdf": "abc123"}))
