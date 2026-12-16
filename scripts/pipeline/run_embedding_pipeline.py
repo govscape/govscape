@@ -6,7 +6,11 @@ import shutil
 import time
 
 from govscape.config import PDF_ARCHIVE_PDF_DIR, DataModel, digest_shards
-from govscape.data_loader import RemoteDirectoryIterator, build_data_loader
+from govscape.data_loader import (
+    DigestListIterator,
+    RemoteDirectoryIterator,
+    build_data_loader,
+)
 from govscape.pdf_processing_pipeline import PDFProcessingPipeline
 from govscape.processing.ocr_processing_stage import OCRProcessingStage
 from govscape.processing.page_image_embedding_stage import PageImageEmbeddingStage
@@ -107,6 +111,21 @@ def main():
         "preparing page images; by default one per CPU. Fewer use less memory.",
     )
     parser.add_argument(
+        "--extraction_stall_seconds",
+        type=float,
+        default=600,
+        help="Give up on a download's unfinished PDFs if extraction finishes no "
+        "task for this long",
+    )
+    parser.add_argument(
+        "--digests_file",
+        type=str,
+        default=None,
+        help="Process the PDF digests listed in this file (one per line; a local "
+        "path, or else a key in the output bucket) instead of the shards. The list "
+        "is dealt out across servers and checkpointed per server.",
+    )
+    parser.add_argument(
         "--pdf_dir",
         type=str,
         default=PDF_ARCHIVE_PDF_DIR,
@@ -184,6 +203,17 @@ def main():
     else:
         max_files_to_process = math.inf
     shards = digest_shards(args.shard_prefix_length)[args.server_id :: args.num_servers]
+    digests: list[str] | None = None
+    if args.digests_file:
+        digests_path = args.digests_file
+        if not os.path.exists(digests_path):
+            digests_path = os.path.join(work_dir, os.path.basename(args.digests_file))
+            data_loader.download_file(args.digests_file, digests_path)
+        with open(digests_path) as f:
+            lines = (line.strip() for line in f)
+            all_digests = sorted({line for line in lines if line})
+        digests = all_digests[args.server_id :: args.num_servers]
+        logging.info(f"{len(digests)} of {len(all_digests)} listed PDFs to process")
     run_extraction = (
         args.do_text_embedding
         or args.do_img_embedding
@@ -191,25 +221,49 @@ def main():
         or args.do_ocr
     )
 
-    def downloads():
-        downloaded = 0
-        number = 0
+    def pdf_iters():
+        """Yields (name, iterator) for each checkpointed source of PDFs."""
+        if digests is not None:
+            stem = os.path.splitext(os.path.basename(args.digests_file))[0]
+            job_name = f"embedding_pipeline_list_{stem}_{args.server_id}"
+            yield (
+                stem,
+                DigestListIterator(
+                    pdf_data_loader,
+                    digests,
+                    prefix=args.pdf_dir,
+                    remote_checkpoint_path=remote_dm.checkpoint_file_path(job_name),
+                    local_checkpoint_path=local_dm.checkpoint_file_path(job_name),
+                    local_dir=work_dir,
+                    use_multiprocessing=False,
+                    checkpoint_loader=data_loader,
+                ),
+            )
+            return
         for shard in shards:
-            if downloaded >= max_files_to_process:
-                return
             job_name = f"embedding_pipeline_shard_{shard}"
             # Threads, not processes: the other stages run in threads, and
             # forking a multi-threaded process can deadlock the children.
-            pdf_iter = RemoteDirectoryIterator(
-                pdf_data_loader,
-                args.pdf_dir,
-                remote_checkpoint_path=remote_dm.checkpoint_file_path(job_name),
-                local_checkpoint_path=local_dm.checkpoint_file_path(job_name),
-                local_dir=work_dir,
-                use_multiprocessing=False,
-                checkpoint_loader=data_loader,
-                name_prefix=shard,
+            yield (
+                f"shard {shard}",
+                RemoteDirectoryIterator(
+                    pdf_data_loader,
+                    args.pdf_dir,
+                    remote_checkpoint_path=remote_dm.checkpoint_file_path(job_name),
+                    local_checkpoint_path=local_dm.checkpoint_file_path(job_name),
+                    local_dir=work_dir,
+                    use_multiprocessing=False,
+                    checkpoint_loader=data_loader,
+                    name_prefix=shard,
+                ),
             )
+
+    def downloads():
+        downloaded = 0
+        number = 0
+        for source, pdf_iter in pdf_iters():
+            if downloaded >= max_files_to_process:
+                return
             while downloaded < max_files_to_process:
                 download_dm = DataModel(os.path.join(work_dir, f"download_{number}"))
                 start = time.time()
@@ -222,9 +276,7 @@ def main():
                 if not pdf_files:
                     break
                 downloaded += len(pdf_files)
-                logging.info(
-                    f"Download {number}: {len(pdf_files)} PDFs from shard {shard}"
-                )
+                logging.info(f"Download {number}: {len(pdf_files)} PDFs from {source}")
                 yield Download(
                     download_dm,
                     pdf_files,
@@ -252,7 +304,10 @@ def main():
         # can wait behind the GPU.
         stages.append(
             PDFExtractionStage(
-                num_workers, render_ocr_pages=args.do_ocr, remove_pdfs=True
+                num_workers,
+                render_ocr_pages=args.do_ocr,
+                remove_pdfs=True,
+                stall_seconds=args.extraction_stall_seconds,
             )
         )
     stages.append(PageBatcher(work_dir, args.pages_per_batch))

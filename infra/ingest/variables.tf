@@ -42,8 +42,14 @@ variable "max_pdfs" {
   default     = null
 }
 
+variable "pipeline_script" {
+  description = "Script the workers run: the embedding pipeline, or e.g. scripts/pipeline/reembed_text_pages.py to re-embed listed pages. It gets the same server and bucket arguments either way."
+  type        = string
+  default     = "scripts/pipeline/run_embedding_pipeline.py"
+}
+
 variable "pipeline_args" {
-  description = "Extra arguments for scripts/pipeline/run_embedding_pipeline.py"
+  description = "Extra arguments for pipeline_script"
   type        = string
   default     = "--text_model_type BGE --visual_model_type CLIP"
 }

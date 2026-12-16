@@ -101,6 +101,34 @@ Keep `num_servers` the same while a run is in progress. Changing it re-deals the
 shards, which is safe because finished shards are skipped, but it replaces every
 worker.
 
+## Re-run listed PDFs or pages
+
+To process particular PDFs again, e.g. the ones a run gave up on, upload a list of
+digests (one per line) to the output bucket and pass it with `--digests_file`.
+The list is dealt out across the workers and checkpointed per worker, in place of
+the shards. A longer `--extraction_stall_seconds` (default 600) gives slow PDFs
+more time before they're given up on.
+
+```sh
+tofu apply -var num_servers=1 -var remote_data_dir=prod-serving/ \
+  -var app_image=ghcr.io/govscape/govscape:sha-<commit> -var vllm_image=vllm/vllm-openai:v0.34.0 \
+  -var "pipeline_args=--text_model_type Qwen3vLLM --visual_model_type SigLIP --do_ocr true \
+    --ocr_type tesseract --digests_file prod-serving/reruns/gave_up.txt \
+    --extraction_stall_seconds 3600"
+```
+
+To recompute only the text embeddings of listed pages, set `pipeline_script` to
+`scripts/pipeline/reembed_text_pages.py` and pass a parquet list of the pages
+(digest, page, txt_chunk, embeddings_chunk) with `--pages_file`. Each embeddings
+chunk is rewritten with the same members and uploaded to the same key.
+
+```sh
+tofu apply -var num_servers=10 -var remote_data_dir=prod-serving/ \
+  -var app_image=ghcr.io/govscape/govscape:sha-<commit> -var vllm_image=vllm/vllm-openai:v0.34.0 \
+  -var pipeline_script=scripts/pipeline/reembed_text_pages.py \
+  -var "pipeline_args=--pages_file clipped_text_pages.parquet"
+```
+
 ## Monitor
 
 ```bash

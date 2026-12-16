@@ -203,12 +203,18 @@ class PDFExtractionStage(ProcessingStage):
     name = "extract"
 
     def __init__(
-        self, cpu_count: int, render_ocr_pages: bool = False, remove_pdfs: bool = False
+        self,
+        cpu_count: int,
+        render_ocr_pages: bool = False,
+        remove_pdfs: bool = False,
+        stall_seconds: float = STALL_SECONDS,
     ):
-        """With remove_pdfs, each batch's PDF files are deleted once extracted."""
+        """With remove_pdfs, each batch's PDF files are deleted once extracted. If
+        no task finishes for stall_seconds, the unfinished PDFs are given up on."""
         self.cpu_count = cpu_count
         self.render_ocr_pages = render_ocr_pages
         self.remove_pdfs = remove_pdfs
+        self.stall_seconds = stall_seconds
 
     def process(self, batch: Batch) -> Batch:
         data_model, pdf_files = batch.data_model, batch.pdf_files
@@ -237,6 +243,7 @@ class PDFExtractionStage(ProcessingStage):
             ],
             self.cpu_count,
             abandoned=None,
+            stall_seconds=self.stall_seconds,
         )
         given_up = {
             pdf_file
