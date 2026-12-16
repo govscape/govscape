@@ -774,3 +774,51 @@ class RemoteDirectoryIterator:
         tasks = [(remote, local, decompress) for remote, local in pairs]
         results = pool.map(_mp_download_file, tasks)
         return [path for file_list in results for path in file_list]
+
+
+class DigestListIterator(RemoteDirectoryIterator):
+    """Iterates a fixed list of PDF digests under prefix, as {digest}.pdf keys,
+    instead of listing the prefix. The checkpoint records how far through the
+    list it has got."""
+
+    def __init__(self, data_loader: DataLoader, digests: list[str], **kwargs) -> None:
+        self.digests = digests
+        self._position = 0
+        super().__init__(data_loader, **kwargs)
+
+    def _load_checkpoint_from_remote(self) -> None:
+        super()._load_checkpoint_from_remote()
+        if self.checkpoint_loader.exists(self.remote_checkpoint_path):
+            with open(self.local_checkpoint_path) as f:
+                self._position = json.load(f).get("position", 0)
+
+    def checkpoint_state(self) -> dict:
+        return {"position": self._position, "finished": self.finished}
+
+    def download_batch(
+        self,
+        max_keys: int = 1000,
+        filter_fn: Callable[[str], bool] | None = None,
+        num_workers: int | None = None,
+        local_dir: str | None = None,
+    ) -> list[str]:
+        local_dir = local_dir or self.local_dir
+        # An empty result means the list is done, so keep going past digests
+        # missing from the archive until some download or the list ends.
+        while not self.finished:
+            digests = self.digests[self._position : self._position + max_keys]
+            self._position += len(digests)
+            self.finished = self._position >= len(self.digests)
+            keys = [f"{self.prefix.rstrip('/')}/{digest}.pdf" for digest in digests]
+            keys = [key for key in keys if self.data_loader.exists(key)]
+            if filter_fn:
+                keys = [key for key in keys if filter_fn(key)]
+            if keys:
+                pairs = [
+                    (key, self._build_local_path(self.prefix, key, local_dir))
+                    for key in keys
+                ]
+                return self._download_files_multithreaded(
+                    pairs, num_workers=num_workers
+                )
+        return []

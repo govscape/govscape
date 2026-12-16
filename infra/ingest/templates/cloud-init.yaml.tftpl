@@ -68,7 +68,7 @@ write_files:
           -e VLLM_URL=http://govscape-vllm:8000 \
           -e AWS_REGION=${region} \
           "$image" \
-          poetry run python -u scripts/pipeline/run_embedding_pipeline.py \
+          poetry run python -u ${pipeline_script} \
           --server_id ${server_id} --num_servers ${num_servers} \
           --endpoint_url= \
           --bucket_name us-west-2.opendata.source.coop/govscape/eota-derivative-data/ \
