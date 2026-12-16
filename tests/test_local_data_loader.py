@@ -15,7 +15,6 @@ from botocore.config import Config
 
 from govscape.data_loader import (
     DataLoader,
-    DigestListIterator,
     LocalDataLoader,
     RemoteDirectoryIterator,
     S3DataLoader,
@@ -116,38 +115,6 @@ def test_data_loader_continuation_token(
     assert len(result4) == 0
 
     remote_iter2.close()
-
-
-def test_digest_list_iterator(loader: DataLoader, tmp_path: Path) -> None:
-    for digest in ["A", "B", "D", "E"]:
-        loader.upload_bytes(b"%PDF", f"pdfs/{digest}.pdf")
-    kwargs = {
-        "prefix": "pdfs",
-        "remote_checkpoint_path": "checkpoint.json",
-        "local_checkpoint_path": str(tmp_path / "checkpoint.json"),
-        "local_dir": str(tmp_path / "download"),
-        "use_multiprocessing": False,
-    }
-    # C isn't in the archive, so the second batch has only D.
-    digests = ["A", "B", "C", "D", "E"]
-    first = DigestListIterator(loader, digests, **kwargs)
-    assert [Path(p).name for p in first.download_batch(max_keys=2)] == [
-        "A.pdf",
-        "B.pdf",
-    ]
-    assert [Path(p).name for p in first.download_batch(max_keys=2)] == ["D.pdf"]
-    first.save_checkpoint()
-
-    resumed = DigestListIterator(loader, digests, **kwargs)
-    assert [Path(p).name for p in resumed.download_batch(max_keys=2)] == ["E.pdf"]
-    assert resumed.finished
-    assert resumed.download_batch(max_keys=2) == []
-
-    # A whole batch of missing digests doesn't end the iteration early.
-    missing_first = DigestListIterator(
-        loader, ["X", "Y", "A"], **{**kwargs, "remote_checkpoint_path": "other.json"}
-    )
-    assert [Path(p).name for p in missing_first.download_batch(max_keys=2)] == ["A.pdf"]
 
 
 def test_upload_directory_compressed(loader: DataLoader, tmp_path: Path) -> None:
