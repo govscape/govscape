@@ -302,6 +302,40 @@ def test_remote_directory_iterator_compressed(
     remote_iter2.close()
 
 
+def _name_and_contents(name: str, contents: bytes) -> tuple[str, bytes]:
+    return name, contents
+
+
+@pytest.mark.parametrize("compress", [True, False])
+@pytest.mark.parametrize("use_multiprocessing", [True, False])
+def test_remote_directory_iterator_read_file(
+    loader: DataLoader, tmp_path: Path, use_multiprocessing: bool, compress: bool
+) -> None:
+    for i in range(5):
+        path = tmp_path / "source" / f"doc_{i}" / f"doc_{i}_0.txt"
+        path.parent.mkdir(parents=True)
+        path.write_text(f"text {i}")
+    loader.upload_directory(
+        str(tmp_path / "source"), "txt", compress=compress, chunk_size=2
+    )
+
+    with RemoteDirectoryIterator(
+        loader,
+        "txt",
+        "checkpoints/checkpoint.json",
+        str(tmp_path / "local_checkpoint.json"),
+        local_dir=str(tmp_path / "download"),
+        use_multiprocessing=use_multiprocessing,
+        read_file=_name_and_contents,
+    ) as remote_iter:
+        results = remote_iter.download_batch(max_keys=10)
+
+    assert sorted((name.split("/")[-2], contents) for name, contents in results) == [
+        (f"doc_{i}", f"text {i}".encode()) for i in range(5)
+    ]
+    assert not [p for p in (tmp_path / "download").rglob("*") if p.is_file()]
+
+
 def test_s3_prefixed_keys(moto_server: str, tmp_path: Path) -> None:
     bucket, config, client = _create_s3_bucket(moto_server)
     loader = S3DataLoader(

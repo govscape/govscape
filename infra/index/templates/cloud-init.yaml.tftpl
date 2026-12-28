@@ -1,8 +1,7 @@
 #cloud-config
 # Builds the ${index} index of ${remote_data_dir} under systemd, then powers the
-# instance off. The index script checkpoints, in the serving directory or (for
-# the vector indexes) in its working directory on the root volume, so a
-# restarted builder resumes where it left off.
+# instance off. The index script's working directory is on the root volume, so a
+# restarted builder continues from what it kept there.
 
 %{ if !gpu ~}
 packages:
@@ -24,14 +23,8 @@ write_files:
 
       build_once() {
         docker rm -f govscape-index >/dev/null 2>&1
-%{ if resumable ~}
-        # The script resumes from its checkpoint in its working directory
-        # (data/prod in the image), so that is kept between attempts.
-%{ else ~}
-        # The script's working directory (data/prod in the image) starts empty;
-        # it downloads what it needs, including the index built so far.
-        rm -rf /var/lib/govscape-index/prod
-%{ endif ~}
+        # The script's working directory (data/prod in the image) is kept between
+        # attempts, so that it can continue from its checkpoint.
         mkdir -p /var/lib/govscape-index
         docker pull "$image" || return 1
 %{ if gpu ~}

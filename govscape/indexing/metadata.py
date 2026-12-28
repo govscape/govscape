@@ -253,10 +253,10 @@ class SQLiteMetadataIndex(AbstractMetadataIndex):
             self.conn = sqlite3.connect(self.db_path)
             self.cursor = self.conn.cursor()
 
-        self.cursor.execute("DROP INDEX IF EXISTS idx_metadata_sub_domain_value_pdf;")
-        self.cursor.execute("DROP INDEX IF EXISTS idx_metadata_sub_domain_pdf;")
-        self.cursor.execute("DROP INDEX IF EXISTS idx_metadata_crawl_date_value_pdf;")
-        self.cursor.execute("DROP INDEX IF EXISTS idx_metadata_crawl_date_pdf;")
+        # save_index() creates them again.
+        self.cursor.execute("DROP INDEX IF EXISTS idx_metadata_digest;")
+        self.cursor.execute("DROP INDEX IF EXISTS idx_metadata_sub_domain_value;")
+        self.cursor.execute("DROP INDEX IF EXISTS idx_metadata_crawl_date_value;")
 
         to_insert = [
             (
@@ -327,19 +327,27 @@ class SQLiteMetadataIndex(AbstractMetadataIndex):
         self.conn = sqlite3.connect(self.db_path)
         self.cursor = self.conn.cursor()
 
+        # Every search looks up its results' digests, and filters look up digests
+        # by value. Without these, each would scan a table of all crawls.
         self.cursor.execute(
-            "CREATE INDEX IF NOT EXISTS idx_metadata_sub_domain_sub_domain_digest "
-            "ON metadata_sub_domain (digest, sub_domain);"
+            "CREATE INDEX IF NOT EXISTS idx_metadata_digest ON metadata (digest);"
         )
         self.cursor.execute(
-            "CREATE INDEX IF NOT EXISTS idx_metadata_crawl_date_crawl_date_digest "
-            "ON metadata_crawl_date (digest, crawl_date);"
+            "CREATE INDEX IF NOT EXISTS idx_metadata_sub_domain_value "
+            "ON metadata_sub_domain (sub_domain, digest);"
+        )
+        self.cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_metadata_crawl_date_value "
+            "ON metadata_crawl_date (crawl_date, digest);"
         )
 
         self.cursor.execute("""PRAGMA journal_mode = WAL;""")
         self.cursor.execute("""PRAGMA optimize;""")
 
         self.conn.commit()
+        # Closing merges the write-ahead log into metadata.db.
+        self.conn.close()
+        self.conn = self.cursor = None
 
     def search(self, digests, predicates: list[Predicate] | None = None):
         cursor = self._read_connection().cursor()

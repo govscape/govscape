@@ -551,11 +551,34 @@ def _init_mp_worker(loader_type: str, loader_kwargs: dict) -> None:
         raise ValueError(f"Unknown loader type: {loader_type}")
 
 
-def _mp_download_file(args: tuple[str, str, bool]) -> list[str]:
+def _mp_download_file(args: tuple) -> list[Any]:
     """Worker function that downloads a single file using the process-local loader."""
-    remote_path, local_path, decompress = args
     assert _mp_loader is not None
-    return _mp_loader.download_file(remote_path, local_path, decompress)
+    return _download_file(_mp_loader, *args)
+
+
+def _download_file(
+    data_loader: DataLoader,
+    remote_path: str,
+    local_path: str,
+    decompress: bool,
+    read_file: Callable[[str, bytes], Any] | None,
+) -> list[Any]:
+    if read_file is None:
+        return data_loader.download_file(remote_path, local_path, decompress)
+    data_loader.download_file(remote_path, local_path)
+    results = []
+    if decompress:
+        with tarfile.open(local_path, "r:gz") as tar:
+            for member in tar:
+                file = tar.extractfile(member)
+                if file is not None:
+                    results.append(read_file(member.name, file.read()))
+    else:
+        with open(local_path, "rb") as f:
+            results.append(read_file(remote_path, f.read()))
+    os.remove(local_path)
+    return results
 
 
 class RemoteDirectoryIterator:
@@ -569,6 +592,7 @@ class RemoteDirectoryIterator:
         use_multiprocessing: bool = True,
         checkpoint_loader: DataLoader | None = None,
         name_prefix: str = "",
+        read_file: Callable[[str, bytes], Any] | None = None,
     ) -> None:
         self.data_loader = data_loader
         # Checkpoints may live in a different store than the iterated data,
@@ -582,6 +606,10 @@ class RemoteDirectoryIterator:
         self.local_dir = local_dir
         self.local_checkpoint_path = local_checkpoint_path
         self.use_multiprocessing = use_multiprocessing
+        # If given, download_batch returns read_file(name, contents) for each file
+        # instead of keeping it on disk. It's called in the download workers, on
+        # the files in an archive without extracting them.
+        self.read_file = read_file
         self.finished: bool = False
         self._continuation_token: str | None = None
         self._mp_pool: Any | None = None
@@ -661,12 +689,13 @@ class RemoteDirectoryIterator:
         filter_fn: Callable[[str], bool] | None = None,
         num_workers: int | None = None,
         local_dir: str | None = None,
-    ) -> list[str]:
-        """Download the next keys into local_dir (default: the iterator's)."""
+    ) -> list[Any]:
+        """Download the next keys into local_dir (default: the iterator's), and
+        return the files' paths (or what read_file returns for them)."""
         if self.finished:
             return []
         local_dir = local_dir or self.local_dir
-        downloaded_paths: list[str] = []
+        downloaded_paths: list[Any] = []
         remaining = max_keys
         while remaining > 0:
             result = self.data_loader.list_objects(
@@ -728,20 +757,17 @@ class RemoteDirectoryIterator:
         pairs: list[tuple[str, str]],
         num_workers: int | None = None,
         decompress: bool = False,
-    ) -> list[str]:
+    ) -> list[Any]:
         if num_workers is None:
             num_workers = min(10, (os.cpu_count() or 1) * 5)
 
         max_workers = min(num_workers, len(pairs))
-        remote_paths = [pair[0] for pair in pairs]
-        local_paths = [pair[1] for pair in pairs]
-        decompress_flags = [decompress] * len(pairs)
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
             results = executor.map(
-                self.data_loader.download_file,
-                remote_paths,
-                local_paths,
-                decompress_flags,
+                lambda pair: _download_file(
+                    self.data_loader, pair[0], pair[1], decompress, self.read_file
+                ),
+                pairs,
             )
             return [path for file_list in results for path in file_list]
 
@@ -765,13 +791,13 @@ class RemoteDirectoryIterator:
         pairs: list[tuple[str, str]],
         num_workers: int | None = None,
         decompress: bool = False,
-    ) -> list[str]:
+    ) -> list[Any]:
         if num_workers is None:
             num_workers = (os.cpu_count() or 1) * 2
 
         max_workers = min(num_workers, len(pairs))
         pool = self._get_mp_pool(max_workers)
-        tasks = [(remote, local, decompress) for remote, local in pairs]
+        tasks = [(*pair, decompress, self.read_file) for pair in pairs]
         results = pool.map(_mp_download_file, tasks)
         return [path for file_list in results for path in file_list]
 

@@ -27,12 +27,12 @@ locals {
   index_commands = {
     txt      = "scripts/indexing/build_ivfpq_index.py --embedding_type txt ${var.ivfpq_args}"
     img_pg   = "scripts/indexing/build_ivfpq_index.py --embedding_type img_pg ${var.ivfpq_args}"
-    keyword  = "scripts/indexing/generate_index_keyword.py --keyword_index_type ${var.keyword_index_type} --num_pages_to_process 1000000000000 --batch_size 1000000"
+    keyword  = "scripts/indexing/generate_index_keyword.py --keyword_index_type ${var.keyword_index_type} --num_pages_to_process 1000000000000"
     metadata = "scripts/indexing/generate_index_metadata.py --num_pages_to_process 1000000000000"
   }
 
-  # The vector indexes are disk-based IVF-PQ indexes (govscape/indexing/ivfpq.py),
-  # built on GPU instances and resumable from their checkpoints.
+  # The vector indexes are disk-based IVF-PQ indexes (IVFPQDiskIndex in
+  # govscape/indexing/vector.py), built on GPU instances.
   vector_indexes = ["txt", "img_pg"]
 
   # One builder per index, so the indexes are built concurrently.
@@ -176,7 +176,7 @@ resource "aws_instance" "builder" {
       market_type = "spot"
       spot_options {
         # After an interruption AWS restarts the builder when capacity returns,
-        # and its index script resumes from its checkpoint.
+        # and its index script runs again (see the README's Progress section).
         spot_instance_type             = "persistent"
         instance_interruption_behavior = "stop"
       }
@@ -191,16 +191,15 @@ resource "aws_instance" "builder" {
     index           = each.key
     command         = local.index_commands[each.key]
     gpu             = local.gpu[each.key]
-    resumable       = contains(local.vector_indexes, each.key)
   })
   user_data_replace_on_change = true
 
-  # A vector builder writes its whole index here (a few TB at archive scale),
-  # with more throughput than gp3's 125 MB/s default.
+  # A builder writes its whole index here (up to a few TB at archive scale), with
+  # more throughput than gp3's 125 MB/s default.
   root_block_device {
     volume_size = contains(local.vector_indexes, each.key) ? var.vector_root_volume_gb : var.root_volume_gb
-    throughput  = contains(local.vector_indexes, each.key) ? 1000 : null
-    iops        = contains(local.vector_indexes, each.key) ? 6000 : null
+    throughput  = 1000
+    iops        = 6000
     volume_type = "gp3"
     encrypted   = true
   }

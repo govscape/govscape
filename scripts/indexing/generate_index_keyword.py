@@ -1,11 +1,24 @@
+"""Build a keyword index of a serving directory's page text, and upload it to the
+serving directory's index_keyword directory once it's finished.
+
+--batch_size and --num_pages_to_process count the pipeline's text chunks, of up to
+1,000 pages each. A checkpoint is kept on the local disk, next to the index, so a
+restarted build adds only the remaining chunks; --restart ignores it.
+"""
+
 import json
 import logging
 import os
 import shutil
 import time
+from collections.abc import Callable
 
 from govscape.config import DataModel
-from govscape.data_loader import RemoteDirectoryIterator, build_data_loader
+from govscape.data_loader import (
+    LocalDataLoader,
+    RemoteDirectoryIterator,
+    build_data_loader,
+)
 from govscape.indexing import (
     LanceDBKeywordIndex,
     LuceneKeywordIndex,
@@ -21,215 +34,117 @@ logging.basicConfig(
     level=logging.INFO,
 )
 
+INDEX_CLASSES: dict[str, Callable] = {
+    "LanceDB": LanceDBKeywordIndex,
+    "SQLite": SQLiteKeywordIndex,
+    "Whoosh": WhooshKeywordIndex,
+    "Lucene": LuceneKeywordIndex,
+    "Tantivy": TantivyKeywordIndex,
+}
 
-if __name__ == "__main__":
-    # FIELDS TO SET --------------------------------------------------------
+
+def read_page(name: str, contents: bytes) -> tuple[str, str, str]:
+    """The text, digest and page of a <digest>/<digest>_<page>.txt file."""
+    digest = os.path.basename(os.path.dirname(name))
+    page = name.removesuffix(".txt").rpartition("_")[2]
+    return contents.decode(errors="replace"), digest, page
+
+
+def main():
     parser = base_argument_parser(description="Generate keyword index")
-    parser.set_defaults(batch_size=100000)
+    parser.set_defaults(batch_size=500)
     parser.add_argument(
         "--keyword_index_type",
-        type=str,
+        choices=list(INDEX_CLASSES),
         default="Tantivy",
-        help="Type of keyword index to use: LanceDB, SQLite, Whoosh, Lucene or Tantivy",
+        help="Type of keyword index to use",
+    )
+    parser.add_argument(
+        "--restart", action="store_true", help="Ignore an existing checkpoint"
     )
     args = parser.parse_args()
 
-    NUM_PAGES_TO_PROCESS = args.num_pages_to_process
-    BATCH_SIZE = args.batch_size
-    INDEX_TYPE = args.keyword_index_type
-
-    # ---------------------------------------------------------------------------
-    BUCKET_NAME = args.bucket_name
-    PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../"))
-    LOCAL_DATA_DIR = os.path.join(PROJECT_ROOT, "data", "prod")
-    REMOTE_DATA_DIR = args.remote_data_dir  # 'prod-serving/'
-
-    local_dm = DataModel(LOCAL_DATA_DIR)
-    remote_dm = DataModel(REMOTE_DATA_DIR)
-    REMOTE_CHECKPOINT_PATH = os.path.join(
-        remote_dm.checkpoints_directory, "checkpoint_text_index.json"
+    project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
+    local_dm = DataModel(os.path.join(project_root, "data", "prod"))
+    remote_dm = DataModel(args.remote_data_dir)
+    local_index = local_dm.index_keyword_directory
+    checkpoint_path = local_dm.checkpoint_file_path(
+        f"keyword_{args.keyword_index_type}"
     )
-    LOCAL_CHECKPOINT_PATH = os.path.join(
-        local_dm.checkpoints_directory, "checkpoint_text_index.json"
-    )
-    REMOTE_PERFORMANCE_PATH = os.path.join(
-        remote_dm.performance_directory, "performance_keyword_index.json"
-    )
-    LOCAL_PERFORMANCE_PATH = os.path.join(
-        local_dm.performance_directory, "performance_keyword_index.json"
-    )
-
-    # Only clear what this script owns; other index scripts share LOCAL_DATA_DIR.
-    for local_dir in (local_dm.txt_directory, local_dm.index_keyword_directory):
-        shutil.rmtree(local_dir, ignore_errors=True)
-
-    os.makedirs(LOCAL_DATA_DIR, exist_ok=True)
-    os.makedirs(local_dm.txt_directory, exist_ok=True)
-    os.makedirs(local_dm.index_keyword_directory, exist_ok=True)
-    os.makedirs(local_dm.checkpoints_directory, exist_ok=True)
-    os.makedirs(local_dm.performance_directory, exist_ok=True)
-
-    # ---------------------------------------------------------------------------
-    pipeline_times = {
-        "list": 0,
-        "download": 0,
-        "keyword_indexing_time": 0,
-        "upload": 0,
-        "pdfs_processed": 0,
-    }
 
     data_loader = build_data_loader(
         args.backend,
-        BUCKET_NAME,
+        args.bucket_name,
         local_base_dir=args.local_base_dir,
         profile_name=args.profile,
         endpoint_url=args.endpoint_url,
     )
+    checkpoint_loader = LocalDataLoader(local_dm.data_dir)
+    if args.restart or not checkpoint_loader.exists(checkpoint_path):
+        checkpoint_loader.delete_object(checkpoint_path)
+        shutil.rmtree(local_index, ignore_errors=True)
+    index = INDEX_CLASSES[args.keyword_index_type](local_index)
+    index.load_index()
+    entries = index.total_entries()
 
-    remote_iter = RemoteDirectoryIterator(
+    # Each checkpoint is saved before its batch is added, so if the build stopped
+    # in between, the index is still at the previous one.
+    if checkpoint_loader.exists(checkpoint_path):
+        with open(checkpoint_path) as f:
+            state = json.load(f)
+        if state["entries"] != entries:
+            state = state["previous"]
+        if state["entries"] != entries:
+            raise RuntimeError(
+                f"{local_index} doesn't match its checkpoint; rerun with --restart"
+            )
+        checkpoint_loader.upload_bytes(json.dumps(state).encode(), checkpoint_path)
+        logging.info(f"Resuming after {entries} pages")
+
+    times = {"download": 0.0, "keyword_indexing_time": 0.0, "upload": 0.0}
+    chunks_read = 0
+    with RemoteDirectoryIterator(
         data_loader,
         remote_dm.txt_directory,
-        remote_checkpoint_path=REMOTE_CHECKPOINT_PATH,
-        local_checkpoint_path=LOCAL_CHECKPOINT_PATH,
+        remote_checkpoint_path=checkpoint_path,
+        local_checkpoint_path=checkpoint_path + ".tmp",
         local_dir=local_dm.txt_directory,
-    )
-
-    remote_existing_idx_files = data_loader.list_objects(
-        remote_dm.index_keyword_directory
-    )
-    # Relative paths are kept: some indexes (e.g. Tantivy) are directories.
-    for remote_file in remote_existing_idx_files.keys:
-        data_loader.download_file(
-            remote_file,
-            os.path.join(
-                local_dm.index_keyword_directory,
-                os.path.relpath(remote_file, remote_dm.index_keyword_directory),
-            ),
-        )
-
-    # uploads dir of files to backend
-    def upload_directory_to_backend(local_dir, remote_dir):
-        data_loader.upload_directory(local_dir, remote_dir)
-
-    # process txts: update index and upload to backend
-    def process_txt_files(txt_files):
-        time_index_start = time.time()
-        if INDEX_TYPE == "LanceDB":
-            index = LanceDBKeywordIndex(local_dm.index_keyword_directory)
-        elif INDEX_TYPE == "SQLite":
-            index = SQLiteKeywordIndex(local_dm.index_keyword_directory)
-        elif INDEX_TYPE == "Whoosh":
-            index = WhooshKeywordIndex(local_dm.index_keyword_directory)
-        elif INDEX_TYPE == "Lucene":
-            index = LuceneKeywordIndex(local_dm.index_keyword_directory)
-        elif INDEX_TYPE == "Tantivy":
-            index = TantivyKeywordIndex(local_dm.index_keyword_directory)
-        else:
-            raise ValueError(
-                "index_type must be 'LanceDB', 'SQLite', 'Whoosh', 'Lucene', "
-                "or 'Tantivy'"
-            )
-
-        index.load_index()
-        names = []
-        pages = []
-        txts = []
-        for txt_file in txt_files:
-            txt_file_path = os.path.join(local_dm.txt_directory, txt_file)
-            if not os.path.exists(txt_file_path):
-                print(f"File {txt_file_path} does not exist. Skipping.")
+        checkpoint_loader=checkpoint_loader,
+        read_file=read_page,
+    ) as remote_iter:
+        while not remote_iter.finished and chunks_read < args.num_pages_to_process:
+            start = time.time()
+            previous = {**remote_iter.checkpoint_state(), "entries": entries}
+            max_keys = min(args.batch_size, args.num_pages_to_process - chunks_read)
+            batch = remote_iter.download_batch(max_keys=max_keys)
+            chunks_read += max_keys
+            times["download"] += time.time() - start
+            if not batch:
                 continue
-            names.append(os.path.basename(os.path.dirname(txt_file_path)))
-            pages.append(txt_file_path.replace(".txt", "").rpartition("_")[2])
-            txt = None
-            with open(txt_file_path) as f:
-                txt = f.read()
-            txts.append(txt)
-        index.add_batch(txts, names, pages)
-        index.save_index()
 
-        pipeline_times["keyword_indexing_time"] += time.time() - time_index_start
-
-        time1 = time.time()
-        # UPLOADING Indexes TO S3 HERE
-        data_loader.upload_directory(
-            local_dm.index_keyword_directory, remote_dm.index_keyword_directory
-        )
-        print("finished uploading keyword index")
-        time2 = time.time()
-
-        pipeline_times["upload"] += time2 - time1
-        pipeline_times["pdfs_processed"] += len(txt_files)
-
-    # overall method that gets the files in batches and runs them through the
-    # pipeline
-    def batched_file_download(BATCH_SIZE):
-        try:
-            data_loader.download_file(REMOTE_PERFORMANCE_PATH, LOCAL_PERFORMANCE_PATH)
-            with open(LOCAL_PERFORMANCE_PATH) as f:
-                existing_pipeline_times = json.load(f)
-                for key in pipeline_times:
-                    pipeline_times[key] = existing_pipeline_times.get(key, 0)
-        except Exception:
-            print("No existing performance file found. Starting fresh.")
-        overall_start_time = time.time()
-        files_processed = 0
-        # Each page of results corresponds to 1 gzipped batch file
-        max_files_to_process = NUM_PAGES_TO_PROCESS
-        while files_processed < max_files_to_process:
-            print("-" * 93)
-            print("FILES PROCESSED: ", files_processed)
-            print("-" * 93)
-
-            time_download = time.time()
-            batch_limit = min(BATCH_SIZE, max_files_to_process - files_processed)
-            local_paths = remote_iter.download_batch(
-                max_keys=batch_limit,
-                filter_fn=lambda key: key.endswith(".txt"),
+            start = time.time()
+            entries += len(batch)
+            remote_iter.save_checkpoint(
+                {
+                    **remote_iter.checkpoint_state(),
+                    "entries": entries,
+                    "previous": previous,
+                }
             )
-            pipeline_times["download"] += time.time() - time_download
+            index.add_batch(*zip(*batch, strict=True))
+            index.save_index()
+            times["keyword_indexing_time"] += time.time() - start
+            logging.info(f"{entries} pages indexed; seconds so far: {times}")
 
-            if not local_paths:
-                break
+    start = time.time()
+    data_loader.upload_directory(local_index, remote_dm.index_keyword_directory)
+    times["upload"] = time.time() - start
+    data_loader.upload_bytes(
+        json.dumps({**times, "pages": entries}, indent=2).encode(),
+        remote_dm.performance_file_path("keyword_index"),
+    )
+    logging.info(f"Uploaded the index of {entries} pages; seconds: {times}")
 
-            local_batch = [
-                os.path.relpath(path, local_dm.txt_directory).replace("\\", "/")
-                for path in local_paths
-            ]
-            process_txt_files(local_batch)
 
-            # Write continuation token to progress file
-            remote_iter.save_checkpoint()
-
-            # Write pipeline_times to a JSON file
-            with open(LOCAL_PERFORMANCE_PATH, "w") as f:
-                json.dump(pipeline_times, f, indent=2)
-
-            # Upload the performance json to backend
-            data_loader.upload_file(LOCAL_PERFORMANCE_PATH, REMOTE_PERFORMANCE_PATH)
-            print("finished uploading current batch")
-            print("pipeline times: ", pipeline_times)
-            files_processed += len(local_paths)
-
-            # delete the directories except for the indices which will continue to be
-            # updated
-            if os.path.exists(local_dm.txt_directory):
-                shutil.rmtree(local_dm.txt_directory)
-                os.makedirs(local_dm.txt_directory, exist_ok=True)
-
-        # After all batches are processed, clean up the directories
-        if os.path.exists(local_dm.txt_directory):
-            shutil.rmtree(local_dm.txt_directory)
-        if os.path.exists(local_dm.index_keyword_directory):
-            shutil.rmtree(local_dm.index_keyword_directory)
-
-        overall_end_time = time.time()
-        print("TOTAL TIME TO LOAD IS ", (overall_end_time - overall_start_time))
-
-    def main():
-        batched_file_download(BATCH_SIZE)
-
-    try:
-        main()
-    finally:
-        remote_iter.close()
+if __name__ == "__main__":
+    main()

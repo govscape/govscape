@@ -74,7 +74,7 @@ variable "instance_profile" {
 }
 
 variable "root_volume_gb" {
-  description = "Root volume size for the keyword and metadata builders; it holds the app image, their input and their index"
+  description = "Root volume size for the keyword and metadata builders, which build their whole index on it: about 0.9 KB per page for keyword (~1.1 TB for 1.2B pages), and ~0.1 TB for metadata's 187M crawls"
   type        = number
-  default     = 200
+  default     = 2000
 }
