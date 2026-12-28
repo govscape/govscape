@@ -7,6 +7,12 @@ terraform {
       source  = "hashicorp/aws"
       version = "~> 6.0"
     }
+    # Only for the gp3a data volume (see api.tf), which the aws provider can't
+    # create with provisioned IOPS and throughput yet.
+    awscc = {
+      source  = "hashicorp/awscc"
+      version = "~> 1.0"
+    }
   }
 
   # The bucket is created by ./bootstrap and stays in us-east-2; its region is
@@ -38,6 +44,10 @@ provider "aws" {
   default_tags {
     tags = local.default_tags
   }
+}
+
+provider "awscc" {
+  region = "us-west-2"
 }
 
 # CloudFront only accepts ACM certificates issued in us-east-1.
