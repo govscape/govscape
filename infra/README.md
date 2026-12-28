@@ -9,7 +9,8 @@ viewer ──HTTPS──► CloudFront (site_domains, ACM cert)
                     │               + spa_rewrite function: extension-less paths → /index.html
                     └─ /api/*   ──► Elastic IP public DNS name:8080 (HTTP) ──► EC2 instance
                                      Docker: ghcr.io/govscape/govscape, run_gunicorn
-                                     indices pulled anonymously from source.coop on start
+                                     indices synced anonymously from source.coop on start
+                                     to a data volume (EBS) that outlives the instance
 browser ──► data.source.coop/govscape/eota-derivative-data/<serving dir>/img  (page images)
         ──► data.source.coop/govscape/eota-pdf-archive/pdfs                    (PDF downloads)
 ```
@@ -62,8 +63,8 @@ gh variable set SITE_DISTRIBUTION_ID     --body "$(tofu output -raw site_distrib
 ## Deploying
 
 - **Frontend:** run `deploy-site.yml` by hand from `main` (`gh workflow run deploy-site.yml --ref main`); it doesn't run on pushes. It builds `interface/`, syncs the build to the site bucket and invalidates `/index.html`. The deploy role only trusts `main`, so runs from other branches fail to get AWS credentials.
-- **API:** `publish-app-image.yml` publishes `ghcr.io/govscape/govscape:sha-<short sha>` (and `:main`) on every push to `main`. To deploy, set `app_image` in `terraform.tfvars` to the new `sha-` tag and run `tofu apply`. This replaces the instance, so expect a few minutes of API downtime while the new one pulls the image, downloads the indices and loads the models. Changing other server settings (`serving_data_dir`, `server_args`, gunicorn settings) works the same way.
-- **New data:** after regenerating the serving directory, restart the service (below). The service downloads the indices again every time it starts.
+- **API:** `publish-app-image.yml` publishes `ghcr.io/govscape/govscape:sha-<short sha>` (and `:main`) on every push to `main`. To deploy, set `app_image` in `terraform.tfvars` to the new `sha-` tag and run `tofu apply`. This replaces the instance, so expect a few minutes of API downtime while the new one pulls the image and loads the models. The data volume, with the indices, moves to the new instance. Changing other server settings (`serving_data_dir`, `server_args`, gunicorn settings) works the same way.
+- **New data:** after regenerating the serving directory, restart the service (below). On every start, the service downloads the index files that are missing or have changed (by size and modification time). It doesn't delete files that are gone from the serving directory, such as a rebuilt keyword index's old segments: to free their space, stop the service, delete that index's directory under `/data/<serving_data_dir>/` and start it again.
 
 ## Operating the instance
 
@@ -72,7 +73,7 @@ There is no SSH; use SSM Session Manager (requires the [Session Manager plugin](
 ```bash
 aws ssm start-session --region us-west-2 --target "$(tofu output -raw api_instance_id)"
 sudo journalctl -u govscape-api -f       # logs
-sudo systemctl restart govscape-api      # re-pull the image tag and the indices
+sudo systemctl restart govscape-api      # re-pull the image tag and any changed indices
 ```
 
 Health check: `curl https://next.govscape.net/api/health/`.
@@ -81,9 +82,11 @@ Security note: traffic between CloudFront and the instance is plain HTTP. The se
 
 ## Sizing
 
-The downloaded indices and the model cache live in `/data`, on the instance's local NVMe instance store: the keyword and metadata indices need fast local disk. Instance-store data is lost on stop/start (not on reboot); the service formats the disk on boot and downloads the indices again. So `instance_type` must be one with instance storage (a `d` type such as `m6id` or `r6id`); `tofu plan` rejects others.
+The downloaded indices and the model cache live in `/data`, on a `gp3a` EBS volume (`awscc_ec2_volume.data`) that is separate from the instance: stopping or replacing the instance keeps it, and `tofu destroy` deletes it. `gp3a` bills for the data stored rather than the volume's size, plus all of the provisioned IOPS and throughput. The volume is therefore sized with room for an updated index file to be downloaded next to the one it replaces (`data_volume_gb`). It's created with the `awscc` provider because the `aws` provider rejects `gp3a` with provisioned IOPS.
 
-The FAISS indices are also held in memory by every gunicorn worker (shared copy-on-write through `preload_app`), and the text and visual models run on the CPU. `m6id.xlarge` (4 vCPU, 16 GiB, 237 GB NVMe) is enough for a 100-PDF serving directory. Before serving the full dataset, size `instance_type` so the instance store fits `index/`, `index_img_pg/`, `index_keyword/` and `index_metadata/` and RAM fits the FAISS indices (a memory-optimized `r6id.*` instance is a good start). Then tune `gunicorn_workers`. Only the first instance-store device is used, so prefer sizes with a single NVMe disk.
+The full archive (~1.2B pages) has an estimated 6 TB of indices: about 2.6 TB for `index/`, 1.9 TB for `index_img_pg/`, 1.2-1.4 TB for `index_keyword/` and 0.1 TB for `index_metadata/`. The first start downloads all of it, which takes several hours: the instance's sustained EBS throughput is the limit (~310 MB/s for `r7i.2xlarge`, with short bursts above that).
+
+The vector indices are served from disk (`--vector_index_type Disk`), so they must be the IVF-PQ indices that `infra/index` builds; `Memory` would need over 550 GB of RAM at this scale. RAM holds the coarse centroids (~1 GB) and the text and visual models, which run on the CPU, and caches what is read from the volume. If searches are slow, compare the volume's read throughput and IOPS in CloudWatch with `data_volume_throughput` and `data_volume_iops`, and with the instance type's own EBS limits, before raising them. Then tune `gunicorn_workers`.
 
 ## Cutover to govscape.net
 

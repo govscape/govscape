@@ -19,15 +19,33 @@ variable "app_image" {
 }
 
 variable "instance_type" {
-  description = "x86_64 instance type with NVMe instance storage, which holds the downloaded indices; FAISS indices are also held in memory, so size RAM to the serving data"
+  description = "x86_64 Nitro instance type. RAM holds the embedding models and the vector indices' coarse centroids, and caches what is read from the data volume"
   type        = string
-  default     = "m6id.xlarge"
+  default     = "r7i.2xlarge"
 }
 
 variable "root_volume_gb" {
-  description = "Root volume size, which holds the OS and the Docker image (data lives on the instance store)"
+  description = "Root volume size, which holds the OS and the Docker image (data lives on the data volume)"
   type        = number
   default     = 60
+}
+
+variable "data_volume_gb" {
+  description = "Data volume size in GiB; gp3a bills only for what is stored. It must fit the serving directory's indices (~6 TB for 1.2B pages) plus a second copy of the largest file (~2.5 TB), for when it's updated"
+  type        = number
+  default     = 10240
+}
+
+variable "data_volume_iops" {
+  description = "Data volume IOPS; reranking vector search results reads ~1,000 vectors per query at random"
+  type        = number
+  default     = 6000
+}
+
+variable "data_volume_throughput" {
+  description = "Data volume throughput in MiB/s; a vector search over 1.2B pages reads ~85 MB of inverted lists"
+  type        = number
+  default     = 500
 }
 
 variable "serving_data_dir" {
@@ -39,7 +57,7 @@ variable "serving_data_dir" {
 variable "server_args" {
   description = "Model and index arguments passed to scripts.serving.run_gunicorn"
   type        = string
-  default     = "--text_model Qwen3 --visual_model SigLIP --keyword_index_type Tantivy --vector_index_type Memory"
+  default     = "--text_model Qwen3 --visual_model SigLIP --keyword_index_type Tantivy --vector_index_type Disk"
 }
 
 variable "gunicorn_workers" {

@@ -1,13 +1,25 @@
+"""Build a metadata index of a serving directory's PDFs and their crawls, and
+upload it to the serving directory's index_metadata directory once it's finished.
+
+--batch_size and --num_pages_to_process count the pipeline's metadata chunks, of up
+to 1,000 PDFs each. The PDFs are gathered in a local DuckDB table and joined with
+the CDX once. An interrupted build starts again, but keeps the downloaded CDX.
+"""
+
 import json
 import logging
 import os
 import shutil
-import time
 
 import duckdb
+import pyarrow as pa
 
 from govscape.config import PDF_ARCHIVE_CDX_KEY, DataModel
-from govscape.data_loader import RemoteDirectoryIterator, build_data_loader
+from govscape.data_loader import (
+    LocalDataLoader,
+    RemoteDirectoryIterator,
+    build_data_loader,
+)
 from govscape.indexing import DuckDBMetadataIndex, SQLiteMetadataIndex
 from govscape.utils import base_argument_parser, extract_subdomain
 
@@ -17,51 +29,54 @@ logging.basicConfig(
     level=logging.INFO,
 )
 
+CRAWLS_PER_BATCH = 100_000
 
-BATCH_SIZE = 100000
+PDFS_SCHEMA = pa.schema(
+    {"digest": pa.string(), "page_count": pa.int64(), "pretty_name": pa.string()}
+)
+
+
+def read_metadata(name: str, contents: bytes) -> dict | None:
+    """The index's fields from a <digest>/metadata.json file."""
+    try:
+        metadata = json.loads(contents)
+    except ValueError as error:
+        logging.warning(f"Error reading {name}: {error}")
+        return None
+    return {
+        "digest": os.path.basename(os.path.dirname(name)),
+        "page_count": metadata.get("num_pages"),
+        "pretty_name": metadata.get("pretty_name", ""),
+        "page_images": metadata.get("page_images"),
+    }
 
 
 def main():
     parser = base_argument_parser(description="Generate metadata index")
+    parser.set_defaults(batch_size=500)
     parser.add_argument(
         "--cdx_parquet_key",
         default=PDF_ARCHIVE_CDX_KEY,
         help="Key of the CDX parquet file within the PDF archive",
     )
     parser.add_argument(
-        "--index_type", type=str, default="SQLite", help="Type of index to create"
+        "--index_type",
+        choices=["SQLite", "DuckDB"],
+        default="SQLite",
+        help="Type of index to create",
     )
     args = parser.parse_args()
-    BUCKET_NAME = args.bucket_name
-    NUM_PAGES_TO_PROCESS = args.num_pages_to_process
 
-    # ---------------------------------------------------------------------------
-    LOCAL_DATA_DIR = os.path.join(
-        os.path.abspath(os.path.join(os.path.dirname(__file__), "../../")),
-        "data",
-        "prod",
-    )
-    REMOTE_DATA_DIR = args.remote_data_dir
-    local_dm = DataModel(LOCAL_DATA_DIR)
-    remote_dm = DataModel(REMOTE_DATA_DIR)
-    REMOTE_CDX_PATH = args.cdx_parquet_key
-    LOCAL_CDX_PATH = os.path.join(LOCAL_DATA_DIR, "CDX", "cdx_metadata.parquet")
-    REMOTE_CHECKPOINT_PATH = os.path.join(
-        remote_dm.checkpoints_directory, "checkpoint_metadata.json"
-    )
-    LOCAL_CHECKPOINT_PATH = os.path.join(
-        local_dm.checkpoints_directory, "checkpoint_metadata.json"
-    )
+    project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
+    local_dm = DataModel(os.path.join(project_root, "data", "prod"))
+    remote_dm = DataModel(args.remote_data_dir)
+    local_index = local_dm.index_metadata_directory
+    build_dir = os.path.join(local_dm.data_dir, "metadata_build")
+    cdx_path = os.path.join(local_dm.data_dir, "CDX", "cdx_metadata.parquet")
 
-    os.makedirs(LOCAL_DATA_DIR, exist_ok=True)
-    os.makedirs(os.path.join(LOCAL_DATA_DIR, "CDX"), exist_ok=True)
-    os.makedirs(local_dm.index_metadata_directory, exist_ok=True)
-    os.makedirs(local_dm.checkpoints_directory, exist_ok=True)
-
-    # ---------------------------------------------------------------------------
     data_loader = build_data_loader(
         args.backend,
-        BUCKET_NAME,
+        args.bucket_name,
         local_base_dir=args.local_base_dir,
         profile_name=args.profile,
         endpoint_url=args.endpoint_url,
@@ -73,154 +88,93 @@ def main():
         profile_name=args.pdf_profile,
         endpoint_url=args.endpoint_url,
     )
+    if not os.path.exists(cdx_path):
+        logging.info("Downloading the CDX")
+        pdf_data_loader.download_file(args.cdx_parquet_key, cdx_path)
 
-    remote_iter = RemoteDirectoryIterator(
+    for directory in (local_index, build_dir):
+        shutil.rmtree(directory, ignore_errors=True)
+        os.makedirs(directory)
+    index: SQLiteMetadataIndex | DuckDBMetadataIndex
+    if args.index_type == "SQLite":
+        index = SQLiteMetadataIndex(local_index)
+    else:
+        index = DuckDBMetadataIndex(local_index)
+    index.build_index()
+
+    # On disk, so that DuckDB can spill the join there too.
+    con = duckdb.connect(os.path.join(build_dir, "pdfs.duckdb"))
+    con.execute(
+        "CREATE TABLE pdfs (digest VARCHAR, page_count BIGINT, pretty_name VARCHAR)"
+    )
+    # The checkpoint is never saved: the build always starts from the first chunk.
+    checkpoint_path = os.path.join(build_dir, "checkpoint.json")
+    chunks_read = 0
+    with RemoteDirectoryIterator(
         data_loader,
         remote_dm.metadata_directory,
-        remote_checkpoint_path=REMOTE_CHECKPOINT_PATH,
-        local_checkpoint_path=LOCAL_CHECKPOINT_PATH,
+        remote_checkpoint_path=checkpoint_path,
+        local_checkpoint_path=checkpoint_path,
         local_dir=local_dm.metadata_directory,
+        checkpoint_loader=LocalDataLoader(build_dir),
+        read_file=read_metadata,
+    ) as remote_iter:
+        while not remote_iter.finished and chunks_read < args.num_pages_to_process:
+            max_keys = min(args.batch_size, args.num_pages_to_process - chunks_read)
+            rows = [row for row in remote_iter.download_batch(max_keys=max_keys) if row]
+            chunks_read += max_keys
+            con.register("batch", pa.Table.from_pylist(rows, schema=PDFS_SCHEMA))
+            con.execute("INSERT INTO pdfs SELECT * FROM batch")
+            con.unregister("batch")
+            page_images = {
+                r["digest"]: r["page_images"] for r in rows if r["page_images"]
+            }
+            if page_images:
+                index.add_page_images(page_images)
+            logging.info(f"{chunks_read} chunks read")
+
+    # A PDF that was processed twice can be in two chunks.
+    logging.info("Joining the PDFs with the CDX")
+    crawls = con.execute(
+        """
+        SELECT c.url, c.crawl_date, p.digest, p.pretty_name, p.page_count
+        FROM read_parquet(?) c
+        INNER JOIN (
+            SELECT
+                digest,
+                any_value(pretty_name) AS pretty_name,
+                any_value(page_count) AS page_count
+            FROM pdfs
+            GROUP BY digest
+        ) p ON p.digest = REPLACE(c.digest, 'sha1:', '')
+        """,
+        [cdx_path],
     )
-
-    # Download the CDX parquet file from S3
-    print("Reading CDX data")
-    os.makedirs(os.path.dirname(LOCAL_CDX_PATH), exist_ok=True)
-    if not os.path.exists(LOCAL_CDX_PATH):
-        pdf_data_loader.download_file(REMOTE_CDX_PATH, LOCAL_CDX_PATH)
-
-    print("Initializing Index")
-
-    # Initialize the SQLite metadata index
-    try:
-        data_loader.download_directory(
-            remote_dm.index_metadata_directory, local_dm.index_metadata_directory
-        )
-    except Exception as e:
-        print(f"No Existing Index File Found: {e}")
-
-    if args.index_type == "SQLite":
-        index = SQLiteMetadataIndex(local_dm.index_metadata_directory)
-    elif args.index_type == "DuckDB":
-        index = DuckDBMetadataIndex(local_dm.index_metadata_directory)
-    else:
-        raise ValueError("index_type must be either 'SQLite' or 'DuckDB'")
-
-    # Create the metadata table
-    index.build_index()
-    files_processed = 0
-
-    # Each page of results corresponds to 1 gzipped batch file
-    max_files_to_process = NUM_PAGES_TO_PROCESS
-    # get the metadata files from backend
-    while files_processed < max_files_to_process:
-        os.makedirs(local_dm.metadata_directory, exist_ok=True)
-        start_time = time.time()
-        print("Downloading Metadata Files from backend")
-        batch_limit = min(BATCH_SIZE, max_files_to_process - files_processed)
-        local_paths = remote_iter.download_batch(
-            max_keys=batch_limit,
-            filter_fn=lambda key: key.endswith(".json"),
-        )
-        if not local_paths:
-            break
-
-        print("Adding Metadata to Index")
-        rows = []
-        for filepath in local_paths:
-            row = _read_metadata_row(filepath)
-            if row is not None:
-                rows.append(row)
-
-        con = duckdb.connect()
-        con.execute("CREATE TEMP TABLE rows_rel (digest VARCHAR, num_pages BIGINT)")
-        con.executemany(
-            "INSERT INTO rows_rel VALUES (?, ?)",
-            [(r["digest"], r["num_pages"]) for r in rows],
-        )
-        result = con.execute(
-            """
-            SELECT r.digest, r.num_pages, c.url, c.crawl_date
-            FROM rows_rel r
-            INNER JOIN (
-                SELECT REPLACE(digest, 'sha1:', '') AS digest, url, crawl_date
-                FROM read_parquet(?)
-            ) c ON r.digest = c.digest
-            """,
-            [LOCAL_CDX_PATH],
-        ).fetchall()
-        con.close()
-
-        pretty_names = {r["digest"]: r.get("pretty_name", "") for r in rows}
-
-        print("Building Index")
-        index.build_index()
-        cur_batch = []
-        rows_added = 0
-        for digest, num_pages, url, crawl_date in result:
-            cur_batch.append(
+    crawls_added = 0
+    while batch := crawls.fetchmany(CRAWLS_PER_BATCH):
+        index.add_batch(
+            [
                 {
                     "crawl_url": url,
                     "crawl_date": crawl_date,
                     "digest": digest,
-                    "pretty_name": pretty_names.get(digest, ""),
+                    "pretty_name": pretty_name,
                     "sub_domain": extract_subdomain(url),
-                    "page_count": num_pages,
+                    "page_count": page_count,
                 }
-            )
-            if len(cur_batch) >= 1000:
-                index.add_batch(cur_batch)
-                rows_added += len(cur_batch)
-                print(f"Added {rows_added} rows to index")
-                cur_batch = []
-        if len(cur_batch) > 0:
-            index.add_batch(cur_batch)
-            rows_added += len(cur_batch)
-            print(f"Added {rows_added} rows to index")
-        index.add_page_images(
-            {r["digest"]: r["page_images"] for r in rows if r["page_images"]}
+                for url, crawl_date, digest, pretty_name, page_count in batch
+            ]
         )
+        crawls_added += len(batch)
+        logging.info(f"{crawls_added} crawls added")
+    con.close()
+    shutil.rmtree(build_dir)
 
-        print("Uploading Index")
-        data_loader.upload_directory(
-            local_dm.index_metadata_directory, remote_dm.index_metadata_directory
-        )
-
-        remote_iter.save_checkpoint()
-        files_processed += len(local_paths)
-        print(
-            "Files Processed", files_processed, "Total Time:", time.time() - start_time
-        )
-        try:
-            if os.path.exists(local_dm.metadata_directory):
-                shutil.rmtree(local_dm.metadata_directory)
-        except Exception as e:
-            print(f"Failed to remove {local_dm.metadata_directory}: {e}")
-    print("Saving Index")
+    logging.info("Saving the index")
     index.save_index()
-
-    print("Uploading Index")
-    data_loader.upload_directory(
-        local_dm.index_metadata_directory, remote_dm.index_metadata_directory
-    )
-
-    remote_iter.close()
+    data_loader.upload_directory(local_index, remote_dm.index_metadata_directory)
+    logging.info("Uploaded the index")
 
 
-def _read_metadata_row(filepath):
-    try:
-        with open(filepath) as f:
-            metadata_json = json.load(f)
-        digest_val = os.path.dirname(filepath).split("/")[-1]
-        return {
-            "digest": digest_val,
-            "num_pages": metadata_json.get("num_pages", None),
-            "creation_date": metadata_json.get("creation_date", None),
-            "pretty_name": metadata_json.get("pretty_name", ""),
-            "page_images": metadata_json.get("page_images"),
-        }
-    except Exception as exc:
-        print(f"Error reading {filepath}: {exc}")
-        return None
-
-
-main()
+if __name__ == "__main__":
+    main()

@@ -31,14 +31,15 @@ served with `--vector_index_type Disk`.
   source.coop lets write to the `govscape/` repositories. The stack adds write
   access to its log group to that role, and removes it on destroy. It doesn't
   attach SSM access: the ingest stack manages that on the same role.
-- **Progress:** the vector builders save their index every 100M vectors in their
-  working directory on the root volume (`vector_root_volume_gb`, 3.5 TB by
-  default, with 1,000 MB/s of throughput), which survives retries and spot
-  interruptions, and continue from the last save after a restart. They upload
-  the finished index; each build starts from scratch on a new instance. The keyword and metadata scripts checkpoint in
-  `<remote_data_dir>/checkpoints/` and add to the index already in the serving
-  directory, so building them again later adds only what's new; to rebuild one
-  from scratch, delete it and its checkpoint first.
+- **Progress:** each builder keeps its index in its working directory on the root
+  volume (`vector_root_volume_gb`, 3.5 TB, and `root_volume_gb`, 2 TB, by default,
+  with 1,000 MB/s of throughput), which survives retries and spot interruptions,
+  and uploads it once it's finished. After a restart the vector builders continue
+  from their last save (every 100M vectors) and the keyword builder from its last
+  batch (500 text chunks); the metadata builder starts again, but keeps the
+  downloaded CDX. A build on a new instance always starts from scratch. Uploading
+  doesn't delete files that are already in the serving directory, so clear its
+  `index_keyword/` before rebuilding a keyword index, whose file names change.
 - **Exits and failures:** a build is retried twice after 60 s; the builder powers
   off when it finishes or after 3 failed attempts. Its messages also go to the
   serial console (`aws ec2 get-console-output --instance-id <id> --latest`).
@@ -60,5 +61,5 @@ tofu apply \
 Build only some indexes with e.g. `-var 'indexes=["keyword"]'`, give an index a
 different instance with e.g. `-var 'instance_types={ txt = "g6.4xlarge" }'`, and
 pass the IVF-PQ build options with e.g. `-var 'ivfpq_args=--nlist 65536'`. For a
-small serving directory, shrink the vector builders' disks with e.g.
-`-var vector_root_volume_gb=200`. The builders stay stopped once done; `tofu destroy` removes them.
+small serving directory, shrink the builders' disks with e.g.
+`-var vector_root_volume_gb=200 -var root_volume_gb=200`. The builders stay stopped once done; `tofu destroy` removes them.

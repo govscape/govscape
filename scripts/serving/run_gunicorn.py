@@ -5,7 +5,7 @@ import subprocess
 import sys
 
 from govscape.config import DataModel
-from govscape.data_loader import RemoteDirectoryIterator, build_data_loader
+from govscape.data_loader import build_data_loader
 
 from .start_api_server import _get_arg_parser
 
@@ -17,27 +17,18 @@ logging.basicConfig(
 
 
 def download_indices(args):
-    # This function can be used to download the index files from S3 before starting
-    # the server. It can be called separately if you want to ensure the indices are
-    # downloaded before starting the server.
-    BUCKET_NAME = args.bucket_name
-    LOCAL_MOCK_DIR = args.local_base_dir
-    REMOTE_DATA_DIR = args.remote_data_directory
-    LOCAL_DATA_DIR = args.local_data_directory
+    # Brings the local index files up to date with the remote ones before starting
+    # the server. Files that are already there are only downloaded again if they
+    # changed remotely, so restarts are quick when the local directory persists.
+    # It can be called separately if you want to ensure the indices are downloaded
+    # before starting the server.
+    local_dm = DataModel(args.local_data_directory)
+    remote_dm = DataModel(args.remote_data_directory)
 
-    local_dm = DataModel(LOCAL_DATA_DIR)
-    remote_dm = DataModel(REMOTE_DATA_DIR)
-
-    REMOTE_CHECKPOINT_PATH = os.path.join(
-        remote_dm.checkpoints_directory, "checkpoint_server.json"
-    )
-    LOCAL_CHECKPOINT_PATH = os.path.join(
-        local_dm.checkpoints_directory, "checkpoint_server.json"
-    )
     data_loader = build_data_loader(
         args.backend,
-        BUCKET_NAME,
-        local_base_dir=LOCAL_MOCK_DIR,
+        args.bucket_name,
+        local_base_dir=args.local_base_dir,
         profile_name=args.profile,
         endpoint_url=args.endpoint_url,
     )
@@ -47,21 +38,9 @@ def download_indices(args):
         (remote_dm.index_img_pg_directory, local_dm.index_img_pg_directory),
         (remote_dm.index_metadata_directory, local_dm.index_metadata_directory),
     ]:
-        with RemoteDirectoryIterator(
-            data_loader,
-            remote_dir,
-            REMOTE_CHECKPOINT_PATH,
-            LOCAL_CHECKPOINT_PATH,
-            local_dir,
-        ) as remote_iter:
-            finished = False
-            while not finished:
-                downloaded_files = remote_iter.download_batch()
-                if len(downloaded_files) == 0:
-                    finished = True
-                    print(
-                        f"Finished downloading indices from {remote_dir} to {local_dir}"
-                    )
+        logging.info(f"Syncing indices from {remote_dir} to {local_dir}")
+        data_loader.download_directory(remote_dir, local_dir)
+        logging.info(f"Finished syncing indices from {remote_dir}")
 
     remote_blacklist = remote_dm.blacklist_file
     local_blacklist = local_dm.blacklist_file

@@ -11,10 +11,6 @@ data "aws_ssm_parameter" "al2023_ami" {
   name = "/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64"
 }
 
-data "aws_ec2_instance_type" "api" {
-  instance_type = var.instance_type
-}
-
 data "aws_ec2_managed_prefix_list" "cloudfront_origin_facing" {
   name = "com.amazonaws.global.cloudfront.origin-facing"
 }
@@ -67,6 +63,33 @@ resource "aws_vpc_security_group_egress_rule" "api_all" {
   ip_protocol       = "-1"
 }
 
+# The downloaded indices and the model cache (/data). It outlives the instance,
+# so stopping or replacing the instance doesn't download the indices again. gp3a
+# bills only for the data stored (IOPS and throughput are billed as provisioned),
+# so the size is headroom for an updated index file to be downloaded next to the
+# one it replaces.
+resource "awscc_ec2_volume" "data" {
+  availability_zone = aws_subnet.public.availability_zone
+  volume_type       = "gp3a"
+  size              = var.data_volume_gb
+  iops              = var.data_volume_iops
+  throughput        = var.data_volume_throughput
+  encrypted         = true
+
+  tags = [
+    for key, value in merge(local.default_tags, { Name = "${local.name}-data" }) :
+    { key = key, value = value }
+  ]
+}
+
+resource "aws_volume_attachment" "data" {
+  device_name = "/dev/sdf"
+  volume_id   = awscc_ec2_volume.data.volume_id
+  instance_id = aws_instance.api.id
+  # Stopping the instance first unmounts the volume cleanly.
+  stop_instance_before_detaching = true
+}
+
 resource "aws_instance" "api" {
   ami                    = data.aws_ssm_parameter.al2023_ami.insecure_value
   instance_type          = var.instance_type
@@ -76,6 +99,7 @@ resource "aws_instance" "api" {
 
   user_data = templatefile("${path.module}/templates/cloud-init.yaml.tftpl", {
     app_image        = var.app_image
+    data_volume_id   = awscc_ec2_volume.data.volume_id
     api_port         = local.api_port
     serving_data_dir = var.serving_data_dir
     server_args      = var.server_args
@@ -102,11 +126,6 @@ resource "aws_instance" "api" {
   }
 
   lifecycle {
-    precondition {
-      condition     = data.aws_ec2_instance_type.api.instance_storage_supported
-      error_message = "instance_type must have NVMe instance storage (e.g. m6id, r6id, c6id); /data lives there."
-    }
-
     # Don't replace the instance whenever AWS publishes a new AMI; a replacement
     # for any other reason picks up the latest one.
     ignore_changes = [ami]
