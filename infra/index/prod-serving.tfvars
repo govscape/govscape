@@ -13,4 +13,9 @@ app_images = {
 
 # There was no spot capacity for the default g6.8xlarge.
 vector_instance_type = "g4dn.8xlarge"
-instance_types       = { keyword = "m7i.4xlarge" }
+
+# Spot interruptions came more often than the vector builders' saves, so they were
+# moved to on-demand instances, with their root volumes.
+use_spot = false
+
+instance_types = { keyword = "m7i.4xlarge" }
