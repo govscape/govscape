@@ -135,3 +135,39 @@ def test_tantivy_keyword_index_tolerates_messy_queries(tmp_path, sample_document
     _, found, _ = index.search("climate-change", k=5)
     assert digests[1] in found
     assert index.search_filtered("resilience", k=5, allowed_names=set()) == ([], [], [])
+
+
+@pytest.mark.parametrize(
+    "query, expected",
+    [
+        ("What are the effects of drought?", "effects drought?"),
+        ("history of the park service", "history park service"),
+        ('"state of the union" in the senate', '"state of the union" senate'),
+        ("'state of the union' in the senate", "'state of the union' senate"),
+        ('the text:"state of the union"~2', 'text:"state of the union"~2'),
+        ('the "unclosed phrase of the', '"unclosed phrase of the'),
+        ("WHO guidance for the us in may", "WHO guidance us may"),
+        ("veterans' benefits for the children's", "veterans' benefits children's"),
+        ("state-of-the-art", "state-of-the-art"),
+        ("the OR of", "the OR of"),
+        ("to be or not to be", "to be or not to be"),
+        ("", ""),
+    ],
+)
+def test_tantivy_keyword_index_drops_filler_words(query, expected):
+    assert TantivyKeywordIndex._drop_filler_words(query) == expected
+
+
+def test_tantivy_keyword_index_ignores_filler_words(tmp_path, sample_documents):
+    texts, digests, pages = sample_documents
+    index = TantivyKeywordIndex((tmp_path / "keyword_index").as_posix())
+    index.build_index()
+    index.add_batch(texts, digests, pages)
+
+    _, found, _ = index.search("what is the strategy for coastal resilience", k=5)
+    assert found == [digests[1]]
+    # Phrases still match word for word.
+    assert index.search('"strategy for climate change"', k=5)[1] == [digests[1]]
+    assert index.search('"strategy for the climate"', k=5)[1] == []
+    # A search for nothing but filler words still searches for them.
+    assert len(index.search("for", k=20)[1]) == sum(" for " in t for t in texts)
