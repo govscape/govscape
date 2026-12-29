@@ -2,6 +2,9 @@
 # replaces it or interrupts it, so apply with this file while they run.
 remote_data_dir = "prod-serving/"
 
+# The keyword and metadata indexes are built, and their builders have been removed.
+indexes = ["txt", "img_pg"]
+
 app_image = "ghcr.io/govscape/govscape:sha-95aa418"
 app_images = {
   keyword  = "ghcr.io/govscape/govscape:sha-8584513"
