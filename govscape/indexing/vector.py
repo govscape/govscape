@@ -78,6 +78,9 @@ class AbstractVectorIndex(AbstractIndex, ABC):
     def get_vectors_for_digests(self, candidate_digests):
         """Return (vectors, digests, pages) for every page of the candidates."""
 
+    def count_pages(self, digests) -> int:
+        return len(self.get_vectors_for_digests(digests)[1])
+
 
 # Each PDF's page vectors, by digest, for get_vectors_for_digests().
 PAGE_VECTORS_DB = "forward_index.lmdb"
@@ -445,6 +448,9 @@ class IVFPQDiskIndex(AbstractVectorIndex):
     # Vectors are read from disk this many at a time: they're scattered across the
     # file, and a disk serves many small reads at once.
     READ_THREADS = 32
+    # The most candidates search_filtered() asks FAISS for, which allocates room for
+    # all of them. It's several times what 128 of 131,072 clusters of 1.2B pages hold.
+    MAX_CANDIDATES = 8_000_000
     fast_long_filters = True
 
     def __init__(
@@ -751,11 +757,12 @@ class IVFPQDiskIndex(AbstractVectorIndex):
         if allowed_names is not None:
             # Enough candidates to expect n_rerank of them to be allowed.
             n_candidates = math.ceil(n_rerank * len(self.digests) / len(allowed_names))
+        limit = min(self.total_entries(), max(n_rerank, self.MAX_CANDIDATES))
         while True:
-            n_candidates = min(n_candidates, self.total_entries())
+            n_candidates = min(n_candidates, limit)
             _, ids = self.index.search(query, n_candidates)
             rows = ids[0][ids[0] >= 0]
-            exhausted = len(rows) < n_candidates or n_candidates == self.total_entries()
+            exhausted = len(rows) < n_candidates or n_candidates == limit
             if allowed_names is not None:
                 rows = rows[
                     pages_in(allowed_names, rows, self.row_digests, self.digests)
@@ -780,11 +787,23 @@ class IVFPQDiskIndex(AbstractVectorIndex):
         their vectors. Fewer than k if the clusters searched have no more."""
         return self._search_impl(query_vector, k, allowed_names=allowed_names)
 
-    def get_vectors_for_digests(self, candidate_digests):
-        values = self.digest_rows.get_many(str(d).encode() for d in candidate_digests)
+    def _rows_for_digests(self, digests) -> np.ndarray:
+        keys = [str(d).encode() for d in digests]
+        self.digest_rows.get_many([])  # Opens it, before there are threads.
+        chunks = [keys[i : i + 64] for i in range(0, len(keys), 64)]
+        with ThreadPoolExecutor(self.READ_THREADS) as pool:
+            values = [
+                v for vs in pool.map(self.digest_rows.get_many, chunks) for v in vs
+            ]
         rows = [np.frombuffer(v, np.uint32) for v in values if v is not None]
-        if not rows:
+        return np.sort(np.concatenate(rows)) if rows else np.empty(0, dtype=np.uint32)
+
+    def count_pages(self, digests) -> int:
+        return len(self._rows_for_digests(digests))
+
+    def get_vectors_for_digests(self, candidate_digests):
+        all_rows = self._rows_for_digests(candidate_digests)
+        if not len(all_rows):
             return np.empty((0, 0), dtype=np.float32), [], []
-        all_rows = np.sort(np.concatenate(rows))
         digests, pages = self._rows_to_results(all_rows)
         return self._read_vectors(all_rows), digests, pages

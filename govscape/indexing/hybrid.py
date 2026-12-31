@@ -232,6 +232,10 @@ class AbstractHybridMetadataIndex(AbstractIndex, ABC):
 
 
 class HybridVectorMetadataIndex(AbstractHybridMetadataIndex):
+    # With more pages than this, a filter's matches are searched with the index, which
+    # misses some of the best ones, as comparing them all takes much longer.
+    MAX_PAGES_COMPARED = 30_000
+
     def __init__(
         self,
         vector_index: AbstractVectorIndex,
@@ -241,6 +245,14 @@ class HybridVectorMetadataIndex(AbstractHybridMetadataIndex):
         self.vector_index = vector_index
 
     def _run_prefilter(self, query_embedding, predicates, target_results, candidates):
+        if (
+            self.index.fast_long_filters
+            and self.vector_index.count_pages(candidates) > self.MAX_PAGES_COMPARED
+        ):
+            return self._search_candidates(
+                query_embedding, predicates, target_results, candidates
+            )
+
         vectors, digests, pages = self.vector_index.get_vectors_for_digests(candidates)
         if len(digests) == 0:
             return [], {}, 0

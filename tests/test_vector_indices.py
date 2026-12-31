@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+
 import pytest
 
 import numpy as np
@@ -152,3 +154,27 @@ def test_disk_index_get_vectors_for_digests(disk_index):
     np.testing.assert_array_equal(
         found_vectors, vectors[[*range(8, 12), *range(36, 40)]]
     )
+
+
+def test_disk_index_counts_pages(disk_index):
+    index, _vectors, digests = disk_index
+    assert index.count_pages(["PDF00009", "missing", "PDF00002"]) == 8
+    assert index.count_pages(set(digests)) == len(digests)
+    assert index.count_pages([]) == 0
+
+
+def test_disk_index_search_filtered_limits_candidates(disk_index, monkeypatch):
+    index, vectors, _digests = disk_index
+    monkeypatch.setattr(type(index), "MAX_CANDIDATES", 1500)
+    ks = []
+    search = index.index.search
+    monkeypatch.setattr(
+        index,
+        "index",
+        SimpleNamespace(search=lambda q, k: ks.append(k) or search(q, k)),
+    )
+
+    _, found, _ = index.search_filtered(vectors[28], 10, {"PDF00007"})
+
+    assert ks == [1500]
+    assert set(found) == {"PDF00007"}

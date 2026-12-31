@@ -455,3 +455,29 @@ def test_hybrid_does_not_list_broad_filters(hybrid_class):
 
     assert names == ["doc_0.pdf", "doc_1.pdf", "doc_2.pdf"]
     assert vector_index.search_filtered_calls == []
+
+
+@pytest.mark.parametrize(("pages", "compared"), [(100, True), (101, False)])
+def test_vector_hybrid_compares_every_page_of_small_filters(
+    monkeypatch, pages, compared
+):
+    monkeypatch.setattr(HybridVectorMetadataIndex, "MAX_PAGES_COMPARED", 100)
+    docs = {"doc_5.pdf", "doc_9.pdf"}
+    vector_index = FilteredSearchVectorIndex()
+    vector_index.count_pages = lambda digests: pages
+    vector_index.get_vectors_for_digests = lambda digests: (
+        np.zeros((2, 4), dtype=np.float32),
+        sorted(digests),
+        ["0", "0"],
+    )
+    metadata_index = ListedMetadataIndex(docs, selectivity=0.01, crawls=100)
+    metadata_index.get_candidate_digests = lambda predicates: docs
+    hybrid = HybridVectorMetadataIndex(vector_index, metadata_index)
+
+    rows, _, state = hybrid.search(
+        np.ones(4), [EqualityPredicate("sub_domain", "epa.gov")], 2
+    )
+
+    assert state.strategy == "prefilter"
+    assert [name for _, name, _ in rows] == ["doc_5.pdf", "doc_9.pdf"]
+    assert (vector_index.search_filtered_calls == []) == compared
