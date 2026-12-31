@@ -256,7 +256,6 @@ class HybridKeywordMetadataIndex(AbstractHybridMetadataIndex):
             return [], {}, 0
 
         current_k = max(1, target_results)
-        old_results_found = -1
         filtered_rows = []
         metadata = {}
 
@@ -276,13 +275,9 @@ class HybridKeywordMetadataIndex(AbstractHybridMetadataIndex):
 
             if len(filtered_rows) >= target_results:
                 break
-            if current_k >= self._index_total_entries():
+            # Fewer pages than asked for means no more match.
+            if len(digests) < current_k or current_k >= self._index_total_entries():
                 break
-
-            results_found = len(filtered_rows)
-            if results_found == old_results_found and not predicates:
-                break
-            old_results_found = results_found
 
             current_k = min(self._index_total_entries(), current_k * 2)
 
@@ -307,8 +302,8 @@ class HybridKeywordMetadataIndex(AbstractHybridMetadataIndex):
 
             if len(filtered_rows) >= target_results:
                 break
-
-            if current_k >= self._index_total_entries():
+            # Fewer pages than asked for means no more match.
+            if len(digests) < current_k or current_k >= self._index_total_entries():
                 break
 
             current_k = min(self._index_total_entries(), current_k * 2)

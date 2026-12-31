@@ -18,6 +18,8 @@ _INHERITED_CONNECTIONS: list[sqlite3.Connection] = []
 
 
 class AbstractMetadataIndex(AbstractIndex, ABC):
+    _crawls_per_date: dict[str, int] | None
+
     @abstractmethod
     def __init__(self, index_metadata_directory):
         self.index_metadata_directory = index_metadata_directory
@@ -101,8 +103,50 @@ class AbstractMetadataIndex(AbstractIndex, ABC):
         """
 
     @abstractmethod
+    def _predicate_sql(self, predicate) -> tuple[str, list[str], list]:
+        """The table with a predicate's field, and its WHERE clauses and params."""
+
     def estimate_selectivity(self, predicates: list[Predicate] | None = None) -> float:
-        """Estimate conjunctive predicate selectivity in [0, 1]."""
+        """Estimate conjunctive predicate selectivity in [0, 1], as the share of
+        crawls that match: counting distinct PDFs takes minutes for a wide range of
+        dates."""
+        if not predicates:
+            return 1.0
+        total = self.total_entries()
+        if total <= 0:
+            return 0.0
+        selectivity = 1.0
+        for predicate in predicates:
+            selectivity *= self._count_crawls(predicate) / total
+        return max(0.0, min(1.0, selectivity))
+
+    def _count_crawls(self, predicate) -> int:
+        table, clauses, params = self._predicate_sql(predicate)
+        if isinstance(predicate, RangePredicate):
+            low, high = (
+                None if value is None else self._normalize_crawl_date(str(value))
+                for value in (predicate.min_val, predicate.max_val)
+            )
+            return sum(
+                count
+                for date, count in self._crawls_by_date().items()
+                if (low is None or date >= low) and (high is None or date <= high)
+            )
+        query = f"SELECT COUNT(*) FROM {table} WHERE " + " AND ".join(clauses)
+        return self._read_connection().execute(query, params).fetchone()[0]
+
+    def _crawls_by_date(self) -> dict[str, int]:
+        # Counted once, by load_index(): it reads every crawl's date.
+        if self._crawls_per_date is None:
+            self._crawls_per_date = dict(
+                self._read_connection()
+                .execute(
+                    "SELECT crawl_date, COUNT(*) FROM metadata_crawl_date "
+                    "GROUP BY crawl_date"
+                )
+                .fetchall()
+            )
+        return self._crawls_per_date
 
     @abstractmethod
     def get_candidate_digests(
@@ -126,7 +170,7 @@ class SQLiteMetadataIndex(AbstractMetadataIndex):
         self.cursor = None
         self._local = threading.local()
         self._total_entries = -1
-        self._total_documents = -1
+        self._crawls_per_date = None
 
     def _predicate_sql(self, predicate):
         fn = predicate.field_name
@@ -184,25 +228,6 @@ class SQLiteMetadataIndex(AbstractMetadataIndex):
         cursor = self._read_connection().cursor()
         cursor.execute(query, params)
         return {row[0] for row in cursor.fetchall()}
-
-    def _count_digests_for_predicate(self, predicate):
-        table, clauses, params = self._predicate_sql(predicate)
-        query = f"SELECT COUNT(DISTINCT digest) FROM {table}"
-        if clauses:
-            query += " WHERE " + " AND ".join(clauses)
-        cursor = self._read_connection().cursor()
-        cursor.execute(query, params)
-        row = cursor.fetchone()
-        return row[0] if row else 0
-
-    def _total_documents_count(self):
-        if self._total_documents != -1:
-            return self._total_documents
-        cursor = self._read_connection().cursor()
-        cursor.execute("SELECT COUNT(DISTINCT digest) FROM metadata")
-        row = cursor.fetchone()
-        self._total_documents = row[0] if row else 0
-        return self._total_documents
 
     def build_index(self):
         if not os.path.exists(self.index_metadata_directory):
@@ -299,7 +324,7 @@ class SQLiteMetadataIndex(AbstractMetadataIndex):
             )
 
         self._total_entries = -1
-        self._total_documents = -1
+        self._crawls_per_date = None
         self.conn.commit()
 
     def add_page_images(self, page_images: dict[str, dict]):
@@ -321,7 +346,8 @@ class SQLiteMetadataIndex(AbstractMetadataIndex):
             cursor = self._read_connection().cursor()
             cursor.execute("SELECT COUNT(*) FROM metadata")
             self._total_entries = cursor.fetchone()[0]
-        self._total_documents = -1
+        self._crawls_per_date = None
+        self._crawls_by_date()
 
     def save_index(self):
         self.conn = sqlite3.connect(self.db_path)
@@ -389,18 +415,6 @@ class SQLiteMetadataIndex(AbstractMetadataIndex):
             self.load_index()
         return self._total_entries
 
-    def estimate_selectivity(self, predicates: list[Predicate] | None = None) -> float:
-        if not predicates:
-            return 1.0
-        total_docs = self._total_documents_count()
-        if total_docs <= 0:
-            return 0.0
-        selectivity = 1.0
-        for predicate in predicates:
-            matching_docs = self._count_digests_for_predicate(predicate)
-            selectivity *= matching_docs / total_docs
-        return max(0.0, min(1.0, selectivity))
-
     def get_candidate_digests(
         self, predicates: list[Predicate] | None = None
     ) -> set[str]:
@@ -424,7 +438,7 @@ class DuckDBMetadataIndex(AbstractMetadataIndex):
         self.conn = None
         self._local = threading.local()
         self._total_entries = -1
-        self._total_documents = -1
+        self._crawls_per_date = None
 
     def _predicate_sql(self, predicate):
         fn = predicate.field_name
@@ -466,25 +480,6 @@ class DuckDBMetadataIndex(AbstractMetadataIndex):
         return {
             row[0] for row in self._read_connection().execute(query, params).fetchall()
         }
-
-    def _count_digests_for_predicate(self, predicate):
-        table, clauses, params = self._predicate_sql(predicate)
-        query = f"SELECT COUNT(DISTINCT digest) FROM {table}"
-        if clauses:
-            query += " WHERE " + " AND ".join(clauses)
-        row = self._read_connection().execute(query, params).fetchone()
-        return row[0] if row else 0
-
-    def _total_documents_count(self):
-        if self._total_documents != -1:
-            return self._total_documents
-        row = (
-            self._read_connection()
-            .execute("SELECT COUNT(DISTINCT digest) FROM metadata")
-            .fetchone()
-        )
-        self._total_documents = row[0] if row else 0
-        return self._total_documents
 
     def _connect(self):
         if self.conn is None:
@@ -593,7 +588,7 @@ class DuckDBMetadataIndex(AbstractMetadataIndex):
             self.conn.unregister("_filter_batch")
 
         self._total_entries = -1
-        self._total_documents = -1
+        self._crawls_per_date = None
 
     def add_page_images(self, page_images: dict[str, dict]):
         self._connect()
@@ -615,7 +610,8 @@ class DuckDBMetadataIndex(AbstractMetadataIndex):
                 .fetchone()
             )
             self._total_entries = result[0] if result else 0
-        self._total_documents = -1
+        self._crawls_per_date = None
+        self._crawls_by_date()
 
     def save_index(self):
         self._connect()
@@ -678,18 +674,6 @@ class DuckDBMetadataIndex(AbstractMetadataIndex):
         if self._total_entries == -1:
             self.load_index()
         return self._total_entries
-
-    def estimate_selectivity(self, predicates: list[Predicate] | None = None) -> float:
-        if not predicates:
-            return 1.0
-        total_docs = self._total_documents_count()
-        if total_docs <= 0:
-            return 0.0
-        selectivity = 1.0
-        for predicate in predicates:
-            matching_docs = self._count_digests_for_predicate(predicate)
-            selectivity *= matching_docs / total_docs
-        return max(0.0, min(1.0, selectivity))
 
     def get_candidate_digests(
         self, predicates: list[Predicate] | None = None
