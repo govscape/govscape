@@ -132,6 +132,30 @@ def test_predicate_no_matches_returns_empty(index):
     assert result == {}
 
 
+@pytest.mark.parametrize(
+    ("predicate", "matching_crawls"),
+    [
+        (EqualityPredicate("sub_domain", "epa.gov"), 3),
+        (EqualityPredicate("sub_domain", "nps.gov"), 0),
+        (EqualityPredicate("crawl_date", "2022-03-15"), 1),
+        (RangePredicate("crawl_date", min_val="2022-03-15"), 4),
+        (RangePredicate("crawl_date", max_val="2022-03-15"), 2),
+        (RangePredicate("crawl_date", min_val="20220101", max_val="20230101"), 2),
+        (RangePredicate("crawl_date"), 5),
+    ],
+)
+def test_selectivity_is_share_of_crawls(index, predicate, matching_crawls):
+    selectivity = index.estimate_selectivity([predicate])
+    assert selectivity == pytest.approx(matching_crawls / len(_RECORDS))
+
+
+def test_selectivity_includes_added_crawls(index):
+    after_2023 = [RangePredicate("crawl_date", min_val="20230101")]
+    assert index.estimate_selectivity(after_2023) == pytest.approx(3 / 5)
+    index.add_batch([{**_RECORDS[0], "crawl_date": "20250101"}])
+    assert index.estimate_selectivity(after_2023) == pytest.approx(4 / 6)
+
+
 def test_concurrent_queries(index):
     # Hybrid search queries the metadata index from several threads at once.
     predicates = [EqualityPredicate("sub_domain", "epa.gov")]
@@ -147,7 +171,7 @@ def test_concurrent_queries(index):
     with ThreadPoolExecutor(max_workers=16) as executor:
         results = list(executor.map(query, range(400)))
 
-    assert expected[0] == pytest.approx(0.5)
+    assert expected[0] == pytest.approx(0.6)
     assert all(result == expected for result in results)
 
 

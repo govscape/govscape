@@ -256,6 +256,53 @@ def test_keyword_hybrid_prefilter_uses_name_filtered_search():
     assert not keyword_index.search_calls
 
 
+class RepeatedPagesKeywordIndex(DummyKeywordIndex):
+    """100,000 pages, of which the query matches 30 of doc_2.pdf's."""
+
+    matches = 30
+
+    def search(self, _query, k):
+        self.search_calls.append(k)
+        n = min(k, self.matches)
+        return [1.0] * n, ["doc_2.pdf"] * n, [str(i) for i in range(n)]
+
+    def search_filtered(self, query, k, allowed_names):
+        self.search_filtered_calls.append((k, set(allowed_names)))
+        result = self.search(query, k)
+        self.search_calls.pop()
+        return result
+
+    def total_entries(self):
+        return 100_000
+
+
+def test_keyword_hybrid_stops_when_no_more_pages_match():
+    predicates = [EqualityPredicate("sub_domain", "epa.gov")]
+
+    keyword_index = RepeatedPagesKeywordIndex()
+    hybrid = HybridKeywordMetadataIndex(keyword_index, KeywordSelectiveMetadataIndex())
+    rows, _, state = hybrid.search("resilience", predicates, target_results=10)
+    assert state.strategy == "prefilter"
+    assert [name for _, name, _ in rows] == ["doc_2.pdf"]
+    assert [k for k, _ in keyword_index.search_filtered_calls] == [10, 20, 40]
+
+    keyword_index = RepeatedPagesKeywordIndex()
+    hybrid = HybridKeywordMetadataIndex(keyword_index, BroadMetadataIndex())
+    rows, _, state = hybrid.search("resilience", predicates, target_results=10)
+    assert state.strategy == "postfilter"
+    assert [name for _, name, _ in rows] == ["doc_2.pdf"]
+    assert keyword_index.search_calls == [12, 24, 48]
+
+
+def test_keyword_hybrid_stops_when_every_page_matches():
+    keyword_index = RepeatedPagesKeywordIndex()
+    keyword_index.matches = keyword_index.total_entries()
+    hybrid = HybridKeywordMetadataIndex(keyword_index, BroadMetadataIndex())
+    rows, _, state = hybrid.search("resilience", [], target_results=10)
+    assert len(rows) == 1
+    assert state.current_k == keyword_index.total_entries()
+
+
 def test_keyword_hybrid_prefilter_applies_blacklist_before_search_filtered():
     keyword_index = DummyKeywordIndex()
     hybrid = HybridKeywordMetadataIndex(
