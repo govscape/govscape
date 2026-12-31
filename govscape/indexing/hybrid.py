@@ -235,6 +235,9 @@ class HybridVectorMetadataIndex(AbstractHybridMetadataIndex):
     # With more pages than this, a filter's matches are searched with the index, which
     # misses some of the best ones, as comparing them all takes much longer.
     MAX_PAGES_COMPARED = 30_000
+    # Higher than for keywords, as an unfiltered search reads 50 vectors from disk for
+    # each result.
+    MAX_CRAWLS_LISTED_PER_RESULT = 20_000
 
     def __init__(
         self,
