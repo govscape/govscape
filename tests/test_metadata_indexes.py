@@ -149,6 +149,41 @@ def test_selectivity_is_share_of_crawls(index, predicate, matching_crawls):
     assert selectivity == pytest.approx(matching_crawls / len(_RECORDS))
 
 
+def _dates(start, end):
+    # As the API makes them: one predicate for each end.
+    return [
+        RangePredicate("crawl_date", min_val=start),
+        RangePredicate("crawl_date", max_val=end),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("predicates", "selectivity", "digests"),
+    [
+        (_dates("20220101", "20230101"), 2 / 5, {"air_quality.pdf"}),
+        # air_quality.pdf was crawled before and after these dates, not between them.
+        (_dates("20220401", "20221231"), 0, set()),
+        (_dates("20230101", "20220101"), 0, set()),
+        (
+            [EqualityPredicate("sub_domain", "epa.gov"), *_dates("20230102", "2024")],
+            3 / 5 * 1 / 5,
+            set(),
+        ),
+        (
+            [
+                *_dates("20230102", "20240101"),
+                EqualityPredicate("sub_domain", "epa.gov"),
+            ],
+            3 / 5 * 2 / 5,
+            {"water_quality.pdf"},
+        ),
+    ],
+)
+def test_predicates_are_combined(index, predicates, selectivity, digests):
+    assert index.estimate_selectivity(predicates) == pytest.approx(selectivity)
+    assert index.get_candidate_digests(predicates) == digests
+
+
 def test_selectivity_includes_added_crawls(index):
     after_2023 = [RangePredicate("crawl_date", min_val="20230101")]
     assert index.estimate_selectivity(after_2023) == pytest.approx(3 / 5)

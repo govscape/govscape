@@ -6,6 +6,8 @@ from abc import ABC, abstractmethod
 
 
 class Predicate(ABC):
+    field_name: str
+
     @abstractmethod
     def __str__(self):
         pass
