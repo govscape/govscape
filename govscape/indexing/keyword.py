@@ -1,10 +1,16 @@
 import contextlib
 import glob
+import json
 import logging
+import math
 import os
 import sqlite3
 import threading
 from abc import ABC, abstractmethod
+from concurrent.futures import ProcessPoolExecutor
+from multiprocessing import get_context
+
+import numpy as np
 
 import pyarrow as pa
 import tantivy
@@ -15,7 +21,7 @@ from whoosh.index import create_in
 from whoosh.qparser import QueryParser
 from whoosh.query import And, Or, Term
 
-from .base import AbstractIndex
+from .base import AbstractIndex, pages_in
 
 lucene = None
 LuceneTerm = None
@@ -427,6 +433,9 @@ class TantivyKeywordIndex(AbstractKeywordIndex):
     # disk whenever it fills.
     WRITER_HEAP_BYTES = 1 << 30
 
+    # The most results search_filtered() ranks to find ones from the allowed PDFs.
+    MAX_RANKED = 2_000_000
+
     # Words left out of searches: nearly every page has them, so they hardly
     # affect the ranking, but reading their page lists takes seconds. Whoosh's
     # list, without the words that matter in government documents ("us", "may").
@@ -444,6 +453,11 @@ class TantivyKeywordIndex(AbstractKeywordIndex):
         # before gunicorn forks its workers, and Tantivy's native handles
         # shouldn't be shared across fork().
         self._index_pid = None
+        # Each page's PDF, as an index into _digests, by segment and then document
+        # number: see save_page_digests().
+        self._page_digests = np.empty(0, dtype=np.uint32)
+        self._digests = np.empty(0, dtype="S")
+        self._segment_starts: list[int] = []
 
     @staticmethod
     def _schema():
@@ -480,6 +494,7 @@ class TantivyKeywordIndex(AbstractKeywordIndex):
         self._open()
 
     def add_batch(self, texts, digests, pages):
+        self.fast_long_filters = False
         index = self._open()
         writer = index.writer(heap_size=self.WRITER_HEAP_BYTES)
         for text, digest, page in zip(texts, digests, pages, strict=True):
@@ -504,11 +519,68 @@ class TantivyKeywordIndex(AbstractKeywordIndex):
             with open(path, "rb", buffering=0) as f:
                 while f.read(1 << 23):
                     pass
+        self._load_page_digests()
 
     def save_index(self):
         return  # add_batch commits.
 
-    def _search_impl(self, query, k, allowed_names=None):
+    def _segments(self) -> list[list]:
+        """The id and number of pages of each segment, in the order Tantivy numbers
+        them."""
+        with open(os.path.join(self.index_path, "meta.json")) as f:
+            return [[s["segment_id"], s["max_doc"]] for s in json.load(f)["segments"]]
+
+    def _page_digests_path(self, name: str) -> str:
+        return os.path.join(self.index_keyword_directory, name)
+
+    def save_page_digests(self) -> None:
+        """Save each page's PDF outside the Tantivy index, once it's built. Tantivy
+        reads a result's PDF from disk, so filtering many results by it is slow."""
+        segments = self._segments()
+        sizes = [size for _, size in segments]
+        with ProcessPoolExecutor(mp_context=get_context("spawn")) as pool:
+            results = list(
+                pool.map(
+                    _read_segment_digests,
+                    [self.index_path] * len(sizes),
+                    range(len(sizes)),
+                    sizes,
+                )
+            )
+        # Segments share PDFs, so number them across all segments.
+        digests, ids = np.unique(
+            np.concatenate([names for names, _ in results]), return_inverse=True
+        )
+        start = 0
+        with open(self._page_digests_path("page_digests.u32"), "wb") as f:
+            for names, pages in results:
+                segment_ids = ids[start : start + len(names)].astype(np.uint32)
+                f.write(segment_ids[pages].tobytes())
+                start += len(names)
+        np.save(self._page_digests_path("digests.npy"), digests)
+        # Written last: it says which index the files are for.
+        with open(self._page_digests_path("page_digests.json"), "w") as f:
+            json.dump({"segments": segments}, f)
+
+    def _load_page_digests(self) -> None:
+        self.fast_long_filters = False
+        path = self._page_digests_path("page_digests.json")
+        if not os.path.exists(path):
+            return
+        segments = self._segments()
+        with open(path) as f:
+            if json.load(f)["segments"] != segments:
+                logging.warning(f"{path} is for another index; ignoring it")
+                return
+        # Read into memory, which the server's workers share, as they're forked later.
+        self._digests = np.load(self._page_digests_path("digests.npy"))
+        self._page_digests = np.fromfile(
+            self._page_digests_path("page_digests.u32"), dtype=np.uint32
+        )
+        self._segment_starts = np.cumsum([0, *(size for _, size in segments)]).tolist()
+        self.fast_long_filters = True
+
+    def _parse(self, query):
         index = self._open()
         # A search for nothing but filler words still searches for them.
         words = set(self._query_analyzer().analyze(query))
@@ -519,17 +591,12 @@ class TantivyKeywordIndex(AbstractKeywordIndex):
         parsed, _errors = parser.parse_query_lenient(
             query, ["text"], conjunction_by_default=True
         )
-        if allowed_names is not None:
-            names = [str(name) for name in allowed_names]
-            if not names:
-                return [], [], []
-            allowed = tantivy.Query.term_set_query(index.schema, "pdf_name", names)
-            parsed = tantivy.Query.boolean_query(
-                [(tantivy.Occur.Must, parsed), (tantivy.Occur.Must, allowed)]
-            )
-        searcher = index.searcher()
+        return parsed
+
+    @staticmethod
+    def _read_results(searcher, hits):
         scores, digests, pages = [], [], []
-        for score, address in searcher.search(parsed, k).hits:
+        for score, address in hits:
             doc = searcher.doc(address)
             scores.append(score)
             digests.append(doc["pdf_name"][0])
@@ -537,13 +604,54 @@ class TantivyKeywordIndex(AbstractKeywordIndex):
         return scores, digests, pages
 
     def search(self, query, k):
-        return self._search_impl(query, k)
+        searcher = self._open().searcher()
+        return self._read_results(searcher, searcher.search(self._parse(query), k).hits)
 
     def search_filtered(self, query, k, allowed_names):
-        return self._search_impl(query, k, allowed_names=allowed_names)
+        allowed_names = {str(name) for name in allowed_names}
+        if not allowed_names:
+            return [], [], []
+        index, parsed = self._open(), self._parse(query)
+        searcher = index.searcher()
+        if self.fast_long_filters:
+            # Rank enough results to expect k from the allowed PDFs; read only those.
+            n = math.ceil(k * len(self._digests) / len(allowed_names))
+            while True:
+                n = min(n, self.MAX_RANKED)
+                hits = searcher.search(parsed, n).hits
+                starts = self._segment_starts
+                rows = np.array([starts[a.segment_ord] + a.doc for _, a in hits], int)
+                allowed = np.flatnonzero(
+                    pages_in(allowed_names, rows, self._page_digests, self._digests)
+                )
+                if len(allowed) >= k or len(hits) < n:
+                    return self._read_results(searcher, [hits[i] for i in allowed[:k]])
+                if n == self.MAX_RANKED:
+                    break
+                n *= 4
+
+        # Few of the results are from the allowed PDFs: have Tantivy look those up.
+        allowed_query = tantivy.Query.term_set_query(
+            index.schema, "pdf_name", list(allowed_names)
+        )
+        parsed = tantivy.Query.boolean_query(
+            [(tantivy.Occur.Must, parsed), (tantivy.Occur.Must, allowed_query)]
+        )
+        return self._read_results(searcher, searcher.search(parsed, k).hits)
 
     def total_entries(self):
         return self._open().searcher().num_docs
+
+
+def _read_segment_digests(index_path: str, segment: int, size: int):
+    """A segment's PDFs, and each of its pages' PDF as an index into them."""
+    searcher = tantivy.Index.open(index_path).searcher()
+    ids: dict[str, int] = {}
+    pages = np.empty(size, dtype=np.uint32)
+    for page in range(size):
+        digest = searcher.doc(tantivy.DocAddress(segment, page))["pdf_name"][0]
+        pages[page] = ids.setdefault(digest, len(ids))
+    return np.array([digest.encode() for digest in ids]), pages
 
 
 class WhooshKeywordIndex(AbstractKeywordIndex):
