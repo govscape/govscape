@@ -2,7 +2,6 @@ import contextlib
 import glob
 import logging
 import os
-import re
 import sqlite3
 import threading
 from abc import ABC, abstractmethod
@@ -440,6 +439,7 @@ class TantivyKeywordIndex(AbstractKeywordIndex):
         self.index_keyword_directory = index_keyword_directory
         self.index_path = os.path.join(index_keyword_directory, "tantivy")
         self._index = None
+        self._query_parser = None
         # The index is opened lazily, once per process: the server is loaded
         # before gunicorn forks its workers, and Tantivy's native handles
         # shouldn't be shared across fork().
@@ -457,8 +457,24 @@ class TantivyKeywordIndex(AbstractKeywordIndex):
         if self._index is None or self._index_pid != os.getpid():
             os.makedirs(self.index_path, exist_ok=True)
             self._index = tantivy.Index(self._schema(), path=self.index_path)
+            # An empty index that only parses searches, without filler words. The
+            # tokenizer is otherwise Tantivy's default, which pages are indexed
+            # with. It drops words before lowercasing them, to keep WHO and IT.
+            self._query_parser = tantivy.Index(self._schema())
+            self._query_parser.register_tokenizer("default", self._query_analyzer())
             self._index_pid = os.getpid()
         return self._index
+
+    @classmethod
+    def _query_analyzer(cls):
+        filler_words = [*cls.FILLER_WORDS, *(w.capitalize() for w in cls.FILLER_WORDS)]
+        return (
+            tantivy.TextAnalyzerBuilder(tantivy.Tokenizer.simple())
+            .filter(tantivy.Filter.remove_long(40))
+            .filter(tantivy.Filter.custom_stopword(filler_words))
+            .filter(tantivy.Filter.lowercase())
+            .build()
+        )
 
     def build_index(self):
         self._open()
@@ -492,27 +508,15 @@ class TantivyKeywordIndex(AbstractKeywordIndex):
     def save_index(self):
         return  # add_batch commits.
 
-    @classmethod
-    def _drop_filler_words(cls, query):
-        # Quoted phrases stay whole, as do queries with operators, whose operands
-        # can't be dropped, and words in capitals (WHO, IT).
-        parts = re.findall(r"""\S*"[^"]*"?\S*|(?<!\S)'[^']*'\S*|\S+""", query)
-        if {"AND", "OR", "NOT"} & set(parts):
-            return query
-        kept = [
-            part
-            for part in parts
-            if part.isupper() or part.lower().rstrip(",.;:?!") not in cls.FILLER_WORDS
-        ]
-        return " ".join(kept) or query
-
     def _search_impl(self, query, k, allowed_names=None):
         index = self._open()
-        query = self._drop_filler_words(query)
+        # A search for nothing but filler words still searches for them.
+        words = set(self._query_analyzer().analyze(query))
+        parser = index if words <= {"and", "or", "not"} else self._query_parser
         # Every term must match, as in the SQLite and Whoosh indexes. Lenient
         # parsing turns what the query language can't parse (stray punctuation,
         # unbalanced quotes) into match-nothing parts, not errors.
-        parsed, _errors = index.parse_query_lenient(
+        parsed, _errors = parser.parse_query_lenient(
             query, ["text"], conjunction_by_default=True
         )
         if allowed_names is not None:

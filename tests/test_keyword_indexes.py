@@ -138,24 +138,43 @@ def test_tantivy_keyword_index_tolerates_messy_queries(tmp_path, sample_document
 
 
 @pytest.mark.parametrize(
-    "query, expected",
+    ("query", "expected"),
     [
-        ("What are the effects of drought?", "effects drought?"),
-        ("history of the park service", "history park service"),
-        ('"state of the union" in the senate', '"state of the union" senate'),
-        ("'state of the union' in the senate", "'state of the union' senate"),
-        ('the text:"state of the union"~2', 'text:"state of the union"~2'),
-        ('the "unclosed phrase of the', '"unclosed phrase of the'),
-        ("WHO guidance for the us in may", "WHO guidance us may"),
-        ("veterans' benefits for the children's", "veterans' benefits children's"),
-        ("state-of-the-art", "state-of-the-art"),
-        ("the OR of", "the OR of"),
-        ("to be or not to be", "to be or not to be"),
-        ("", ""),
+        ("How were the permits reviewed?", {"permits"}),
+        ("A permit", {"permit"}),
+        # Words in capitals are names.
+        ("WHO report", {"who"}),
+        ("who report", {"who", "report"}),
+        # A phrase's filler words match any word, but keep its other words' places.
+        ('"freedom of information"', {"act"}),
+        ('"freedom of the information"', set()),
+        ('"of the" permit', {"permit"}),
+        ("report NOT the", {"who", "report"}),
+        ("the OR permit", {"permit"}),
+        # Searches for nothing but filler words still search for them.
+        ("to be or not to be", {"hamlet"}),
+        ("the AND were", {"permits"}),
+        ("", set()),
     ],
 )
-def test_tantivy_keyword_index_drops_filler_words(query, expected):
-    assert TantivyKeywordIndex._drop_filler_words(query) == expected
+def test_tantivy_keyword_index_drops_filler_words(tmp_path, query, expected):
+    pages = {
+        "act": "freedom of information act request",
+        "about": "information about freedom",
+        "permits": "the permits were reviewed",
+        "permit": "permit required",
+        "hamlet": "to be or not to be",
+        "who": "WHO report on malaria",
+        "report": "report on malaria",
+    }
+    index = TantivyKeywordIndex((tmp_path / "keyword_index").as_posix())
+    index.build_index()
+    index.add_batch(list(pages.values()), list(pages), [0] * len(pages))
+
+    assert set(index.search(query, k=10)[1]) == expected
+    # Pages added after a search keep their filler words.
+    index.add_batch(["the of and"], ["filler"], [0])
+    assert index.search("the of and", k=10)[1] == ["filler"]
 
 
 def test_tantivy_keyword_index_ignores_filler_words(tmp_path, sample_documents):
@@ -166,7 +185,7 @@ def test_tantivy_keyword_index_ignores_filler_words(tmp_path, sample_documents):
 
     _, found, _ = index.search("what is the strategy for coastal resilience", k=5)
     assert found == [digests[1]]
-    # Phrases still match word for word.
+    # Phrases still match in order.
     assert index.search('"strategy for climate change"', k=5)[1] == [digests[1]]
     assert index.search('"strategy for the climate"', k=5)[1] == []
     # A search for nothing but filler words still searches for them.
