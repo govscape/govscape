@@ -135,3 +135,58 @@ def test_tantivy_keyword_index_tolerates_messy_queries(tmp_path, sample_document
     _, found, _ = index.search("climate-change", k=5)
     assert digests[1] in found
     assert index.search_filtered("resilience", k=5, allowed_names=set()) == ([], [], [])
+
+
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        ("How were the permits reviewed?", {"permits"}),
+        ("A permit", {"permit"}),
+        # Words in capitals are names.
+        ("WHO report", {"who"}),
+        ("who report", {"who", "report"}),
+        # A phrase's filler words match any word, but keep its other words' places.
+        ('"freedom of information"', {"act"}),
+        ('"freedom of the information"', set()),
+        ('"of the" permit', {"permit"}),
+        ("report NOT the", {"who", "report"}),
+        ("the OR permit", {"permit"}),
+        # Searches for nothing but filler words still search for them.
+        ("to be or not to be", {"hamlet"}),
+        ("the AND were", {"permits"}),
+        ("", set()),
+    ],
+)
+def test_tantivy_keyword_index_drops_filler_words(tmp_path, query, expected):
+    pages = {
+        "act": "freedom of information act request",
+        "about": "information about freedom",
+        "permits": "the permits were reviewed",
+        "permit": "permit required",
+        "hamlet": "to be or not to be",
+        "who": "WHO report on malaria",
+        "report": "report on malaria",
+    }
+    index = TantivyKeywordIndex((tmp_path / "keyword_index").as_posix())
+    index.build_index()
+    index.add_batch(list(pages.values()), list(pages), [0] * len(pages))
+
+    assert set(index.search(query, k=10)[1]) == expected
+    # Pages added after a search keep their filler words.
+    index.add_batch(["the of and"], ["filler"], [0])
+    assert index.search("the of and", k=10)[1] == ["filler"]
+
+
+def test_tantivy_keyword_index_ignores_filler_words(tmp_path, sample_documents):
+    texts, digests, pages = sample_documents
+    index = TantivyKeywordIndex((tmp_path / "keyword_index").as_posix())
+    index.build_index()
+    index.add_batch(texts, digests, pages)
+
+    _, found, _ = index.search("what is the strategy for coastal resilience", k=5)
+    assert found == [digests[1]]
+    # Phrases still match in order.
+    assert index.search('"strategy for climate change"', k=5)[1] == [digests[1]]
+    assert index.search('"strategy for the climate"', k=5)[1] == []
+    # A search for nothing but filler words still searches for them.
+    assert len(index.search("for", k=20)[1]) == sum(" for " in t for t in texts)

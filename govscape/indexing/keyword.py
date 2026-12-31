@@ -1,4 +1,5 @@
 import contextlib
+import glob
 import logging
 import os
 import sqlite3
@@ -7,6 +8,7 @@ from abc import ABC, abstractmethod
 
 import pyarrow as pa
 import tantivy
+from whoosh.analysis import STOP_WORDS
 from whoosh.fields import ID, NUMERIC, TEXT, Schema
 from whoosh.filedb.filestore import FileStorage
 from whoosh.index import create_in
@@ -425,10 +427,19 @@ class TantivyKeywordIndex(AbstractKeywordIndex):
     # disk whenever it fills.
     WRITER_HEAP_BYTES = 1 << 30
 
+    # Words left out of searches: nearly every page has them, so they hardly
+    # affect the ranking, but reading their page lists takes seconds. Whoosh's
+    # list, without the words that matter in government documents ("us", "may").
+    FILLER_WORDS = (STOP_WORDS - {"may", "tbd", "us"}) | {
+        *("did", "do", "does", "how", "was", "were"),
+        *("what", "where", "which", "who", "why"),
+    }
+
     def __init__(self, index_keyword_directory):
         self.index_keyword_directory = index_keyword_directory
         self.index_path = os.path.join(index_keyword_directory, "tantivy")
         self._index = None
+        self._query_parser = None
         # The index is opened lazily, once per process: the server is loaded
         # before gunicorn forks its workers, and Tantivy's native handles
         # shouldn't be shared across fork().
@@ -446,8 +457,24 @@ class TantivyKeywordIndex(AbstractKeywordIndex):
         if self._index is None or self._index_pid != os.getpid():
             os.makedirs(self.index_path, exist_ok=True)
             self._index = tantivy.Index(self._schema(), path=self.index_path)
+            # An empty index that only parses searches, without filler words. The
+            # tokenizer is otherwise Tantivy's default, which pages are indexed
+            # with. It drops words before lowercasing them, to keep WHO and IT.
+            self._query_parser = tantivy.Index(self._schema())
+            self._query_parser.register_tokenizer("default", self._query_analyzer())
             self._index_pid = os.getpid()
         return self._index
+
+    @classmethod
+    def _query_analyzer(cls):
+        filler_words = [*cls.FILLER_WORDS, *(w.capitalize() for w in cls.FILLER_WORDS)]
+        return (
+            tantivy.TextAnalyzerBuilder(tantivy.Tokenizer.simple())
+            .filter(tantivy.Filter.remove_long(40))
+            .filter(tantivy.Filter.custom_stopword(filler_words))
+            .filter(tantivy.Filter.lowercase())
+            .build()
+        )
 
     def build_index(self):
         self._open()
@@ -471,16 +498,25 @@ class TantivyKeywordIndex(AbstractKeywordIndex):
             # will find nothing.
             logging.warning(f"No Tantivy index in {self.index_path}; starting empty")
         self._open().reload()
+        # Every search reads the page lengths (~2 bytes per page) at random, so
+        # have the OS cache them up front.
+        for path in glob.glob(os.path.join(self.index_path, "*.fieldnorm")):
+            with open(path, "rb", buffering=0) as f:
+                while f.read(1 << 23):
+                    pass
 
     def save_index(self):
         return  # add_batch commits.
 
     def _search_impl(self, query, k, allowed_names=None):
         index = self._open()
+        # A search for nothing but filler words still searches for them.
+        words = set(self._query_analyzer().analyze(query))
+        parser = index if words <= {"and", "or", "not"} else self._query_parser
         # Every term must match, as in the SQLite and Whoosh indexes. Lenient
         # parsing turns what the query language can't parse (stray punctuation,
         # unbalanced quotes) into match-nothing parts, not errors.
-        parsed, _errors = index.parse_query_lenient(
+        parsed, _errors = parser.parse_query_lenient(
             query, ["text"], conjunction_by_default=True
         )
         if allowed_names is not None:
