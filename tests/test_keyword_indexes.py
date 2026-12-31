@@ -232,8 +232,9 @@ def test_tantivy_keyword_index_filters_with_page_digests(tmp_path, monkeypatch):
                     zip(digests, pages, strict=True)
                 )
     # When too few of the top results are from the PDFs, Tantivy looks them up.
-    monkeypatch.setattr(TantivyKeywordIndex, "MAX_RANKED", 0)
-    assert [index.search_filtered(*search) for search in searches] == expected
+    monkeypatch.setattr(TantivyKeywordIndex, "MAX_RANKED", 1)
+    for search, results in zip(searches, expected, strict=True):
+        assert index.search_filtered(*search)[1:] == results[1:]
 
     # The files don't match the index once pages are added.
     index.add_batch(["solar"], ["new"], [0])

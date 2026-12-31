@@ -616,7 +616,8 @@ class TantivyKeywordIndex(AbstractKeywordIndex):
         if self.fast_long_filters:
             # Rank enough results to expect k from the allowed PDFs; read only those.
             n = math.ceil(k * len(self._digests) / len(allowed_names))
-            while n <= self.MAX_RANKED:
+            while True:
+                n = min(n, self.MAX_RANKED)
                 hits = searcher.search(parsed, n).hits
                 starts = self._segment_starts
                 rows = np.array([starts[a.segment_ord] + a.doc for _, a in hits], int)
@@ -625,6 +626,8 @@ class TantivyKeywordIndex(AbstractKeywordIndex):
                 )
                 if len(allowed) >= k or len(hits) < n:
                     return self._read_results(searcher, [hits[i] for i in allowed[:k]])
+                if n == self.MAX_RANKED:
+                    break
                 n *= 4
 
         # Few of the results are from the allowed PDFs: have Tantivy look those up.
