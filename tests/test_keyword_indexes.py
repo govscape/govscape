@@ -1,3 +1,4 @@
+import random
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -190,3 +191,53 @@ def test_tantivy_keyword_index_ignores_filler_words(tmp_path, sample_documents):
     assert index.search('"strategy for the climate"', k=5)[1] == []
     # A search for nothing but filler words still searches for them.
     assert len(index.search("for", k=20)[1]) == sum(" for " in t for t in texts)
+
+
+def test_tantivy_keyword_index_filters_with_page_digests(tmp_path, monkeypatch):
+    rng = random.Random(0)
+    index = TantivyKeywordIndex((tmp_path / "keyword_index").as_posix())
+    index.build_index()
+    # Several segments, with PDFs that are in more than one.
+    for _ in range(3):
+        digests = [f"pdf_{rng.randrange(200)}" for _ in range(300)]
+        texts = ["solar " * rng.randint(1, 9) + "power " * (i % 2) for i in range(300)]
+        index.add_batch(texts, digests, range(300))
+    index.load_index()
+    assert not index.fast_long_filters
+
+    filters = [
+        {f"pdf_{i}" for i in range(0, 200, step)} | {"missing"} for step in (1, 7, 90)
+    ]
+    searches = [
+        (query, k, names)
+        for query in ("solar", "solar power", "wind")
+        for k in (1, 20, 1000)
+        for names in filters
+    ]
+    expected = [index.search_filtered(*search) for search in searches]
+
+    index.save_page_digests()
+    index.load_index()
+    assert index.fast_long_filters
+    with monkeypatch.context() as patch:
+        # Tantivy only ranks the results here; it doesn't look up the PDFs.
+        patch.setattr("govscape.indexing.keyword.tantivy.Query", None)
+        for search, (scores, digests, pages) in zip(searches, expected, strict=True):
+            found = index.search_filtered(*search)
+            # Looking up the PDFs adds 1 to each score.
+            assert found[0] == pytest.approx([score - 1 for score in scores], abs=1e-6)
+            assert set(found[1]) <= search[2]
+            if len(scores) < search[1]:
+                assert sorted(zip(*found[1:], strict=True)) == sorted(
+                    zip(digests, pages, strict=True)
+                )
+    # When too few of the top results are from the PDFs, Tantivy looks them up.
+    monkeypatch.setattr(TantivyKeywordIndex, "MAX_RANKED", 0)
+    assert [index.search_filtered(*search) for search in searches] == expected
+
+    # The files don't match the index once pages are added.
+    index.add_batch(["solar"], ["new"], [0])
+    assert index.search_filtered("solar", 5, {"new"})[1] == ["new"]
+    index.load_index()
+    assert not index.fast_long_filters
+    assert index.search_filtered("solar", 5, {"new"})[1] == ["new"]

@@ -53,6 +53,8 @@ The complete_cdx.parquet file has the following columns:
 
 Each in-memory (FAISS) vector index directory holds `forward_index.lmdb`, an LMDB store mapping a PDF digest to the exact vectors of its pages, used for prefiltered (metadata-filtered) search. Disk (IVF-PQ) indexes keep their vectors in `vectors.f16` instead, with `digest_rows.lmdb` mapping each PDF to its rows.
 
+The Tantivy keyword index directory also holds `page_digests.u32`, each page's PDF as an index into `digests.npy` (by segment, then document number), for searches filtered to many PDFs, and `page_digests.json`, the index segments these were made from. Without them, or if the segments differ, those searches are slower.
+
 The metadata.db database has a table with the columns:
 * url TEXT,
 * crawl_date TEXT,

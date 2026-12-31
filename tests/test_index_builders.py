@@ -57,6 +57,7 @@ def pages(tmp_path: Path) -> list[tuple[str, str]]:
 def _indexed_pages(directory: Path) -> list[tuple[str, str]]:
     index = TantivyKeywordIndex(str(directory))
     index.load_index()
+    assert index.fast_long_filters
     _, digests, page_numbers = index.search("budget", 100)
     return sorted(zip(digests, page_numbers, strict=True))
 

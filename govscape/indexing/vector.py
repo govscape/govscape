@@ -15,7 +15,7 @@ import numpy as np
 
 import pyarrow as pa
 
-from .base import AbstractIndex
+from .base import AbstractIndex, pages_in
 from .kv_store import KVStore
 
 
@@ -445,6 +445,7 @@ class IVFPQDiskIndex(AbstractVectorIndex):
     # Vectors are read from disk this many at a time: they're scattered across the
     # file, and a disk serves many small reads at once.
     READ_THREADS = 32
+    fast_long_filters = True
 
     def __init__(
         self,
@@ -756,10 +757,9 @@ class IVFPQDiskIndex(AbstractVectorIndex):
             rows = ids[0][ids[0] >= 0]
             exhausted = len(rows) < n_candidates or n_candidates == self.total_entries()
             if allowed_names is not None:
-                pdfs, row_pdfs = np.unique(self.row_digests[rows], return_inverse=True)
-                names = self.digests[pdfs].tolist()
-                allowed = np.array([n.decode() in allowed_names for n in names], bool)
-                rows = rows[allowed[row_pdfs]]
+                rows = rows[
+                    pages_in(allowed_names, rows, self.row_digests, self.digests)
+                ]
             if len(rows) >= k or exhausted:
                 break
             n_candidates *= 2

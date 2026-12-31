@@ -27,7 +27,12 @@ class HybridSearchState:
 
 
 class AbstractHybridMetadataIndex(AbstractIndex, ABC):
-    def __init__(self, metadata_index: AbstractMetadataIndex):
+    # A filter's matches are listed before a search (see _run_postfilter) if there are
+    # at most this many for each result the search would need otherwise.
+    MAX_CRAWLS_LISTED_PER_RESULT = 5000
+
+    def __init__(self, index: AbstractIndex, metadata_index: AbstractMetadataIndex):
+        self.index = index
         self.metadata_index = metadata_index
 
     @staticmethod
@@ -86,14 +91,10 @@ class AbstractHybridMetadataIndex(AbstractIndex, ABC):
         )
         return strategy, prefilter_cost, postfilter_cost
 
-    @abstractmethod
-    def _index_total_entries(self) -> int:
-        pass
-
     def total_entries(self) -> int:
-        return self._index_total_entries()
+        return self.index.total_entries()
 
-    def _search_candidates(self, index, query, predicates, target_results, candidates):
+    def _search_candidates(self, query, predicates, target_results, candidates):
         """Search only the candidate PDFs, with the index's search_filtered()."""
         if not candidates:
             return [], {}, 0
@@ -105,7 +106,7 @@ class AbstractHybridMetadataIndex(AbstractIndex, ABC):
         # Since we cannot know in advance how many results will remain after
         # deduplication, we still need a loop.
         while len(filtered_rows) < target_results:
-            distances, digests, pages = index.search_filtered(
+            distances, digests, pages = self.index.search_filtered(
                 query,
                 current_k,
                 candidates,
@@ -119,10 +120,10 @@ class AbstractHybridMetadataIndex(AbstractIndex, ABC):
             if len(filtered_rows) >= target_results:
                 break
             # Fewer pages than asked for means no more match.
-            if len(digests) < current_k or current_k >= self._index_total_entries():
+            if len(digests) < current_k or current_k >= self.total_entries():
                 break
 
-            current_k = min(self._index_total_entries(), current_k * 2)
+            current_k = min(self.total_entries(), current_k * 2)
 
         return filtered_rows[:target_results], metadata, current_k
 
@@ -136,11 +137,46 @@ class AbstractHybridMetadataIndex(AbstractIndex, ABC):
     ):
         pass
 
-    @abstractmethod
     def _run_postfilter(
-        self, query_embedding, predicates, target_results, blacklist, selectivity
+        self, query, predicates, target_results, blacklist, selectivity
     ):
-        pass
+        safe_selectivity = max(selectivity, 1e-6)
+        current_k = int(math.ceil(target_results * (1.0 / safe_selectivity)))
+
+        # Searching for current_k results reads something from disk for each one, most
+        # of them only to be filtered out. Unless the filter matches too much to list,
+        # list what it matches and read only those.
+        matching_crawls = safe_selectivity * self._metadata_size()
+        if (
+            predicates
+            and self.index.fast_long_filters
+            and matching_crawls <= self.MAX_CRAWLS_LISTED_PER_RESULT * current_k
+        ):
+            candidates = self.metadata_index.get_candidate_digests(predicates)
+            return self._search_candidates(
+                query, predicates, target_results, candidates.difference(blacklist)
+            )
+
+        filtered_rows = []
+        metadata = {}
+
+        while len(filtered_rows) < target_results:
+            distances, digests, pages = self.index.search(query, current_k)
+            deduped = self.deduplicate_by_digest(distances, digests, pages)
+            deduped = self._apply_blacklist(deduped, blacklist)
+            candidate_digests = [digest for _, digest, _ in deduped]
+            metadata = self.metadata_index.search(candidate_digests, predicates)
+            filtered_rows = [row for row in deduped if row[1] in metadata]
+
+            if len(filtered_rows) >= target_results:
+                break
+            # Fewer pages than asked for means no more match.
+            if len(digests) < current_k or current_k >= self.total_entries():
+                break
+
+            current_k = min(self.total_entries(), current_k * 2)
+
+        return filtered_rows[:target_results], metadata, current_k
 
     def search(
         self,
@@ -196,20 +232,13 @@ class AbstractHybridMetadataIndex(AbstractIndex, ABC):
 
 
 class HybridVectorMetadataIndex(AbstractHybridMetadataIndex):
-    # A filter's matches are listed before a vector search (see _run_postfilter) if
-    # there are at most this many for each result the search would need otherwise.
-    MAX_CRAWLS_LISTED_PER_RESULT = 5000
-
     def __init__(
         self,
         vector_index: AbstractVectorIndex,
         metadata_index: AbstractMetadataIndex,
     ):
-        super().__init__(metadata_index=metadata_index)
+        super().__init__(vector_index, metadata_index)
         self.vector_index = vector_index
-
-    def _index_total_entries(self) -> int:
-        return self.vector_index.total_entries()
 
     def _run_prefilter(self, query_embedding, predicates, target_results, candidates):
         vectors, digests, pages = self.vector_index.get_vectors_for_digests(candidates)
@@ -238,68 +267,13 @@ class HybridVectorMetadataIndex(AbstractHybridMetadataIndex):
         metadata = self.metadata_index.search(selected_digests, predicates)
         return selected_rows, metadata, len(digests)
 
-    def _run_postfilter(
-        self,
-        query_embedding,
-        predicates,
-        target_results,
-        blacklist,
-        selectivity,
-    ):
-        safe_selectivity = max(selectivity, 1e-6)
-        current_k = int(math.ceil(target_results * (1.0 / safe_selectivity)))
-
-        # Searching for current_k results reads many vectors from disk for each
-        # one, most of them only to be filtered out. Unless the filter matches too
-        # much to list, list what it matches and read only those vectors.
-        matching_crawls = safe_selectivity * self._metadata_size()
-        if (
-            predicates
-            and hasattr(self.vector_index, "search_filtered")
-            and matching_crawls <= self.MAX_CRAWLS_LISTED_PER_RESULT * current_k
-        ):
-            candidates = self.metadata_index.get_candidate_digests(predicates)
-            return self._search_candidates(
-                self.vector_index,
-                query_embedding,
-                predicates,
-                target_results,
-                candidates.difference(blacklist),
-            )
-
-        filtered_rows = []
-        metadata = {}
-
-        while len(filtered_rows) < target_results:
-            distances, digests, pages = self.vector_index.search(
-                query_embedding, current_k
-            )
-            deduped = self.deduplicate_by_digest(distances, digests, pages)
-            deduped = self._apply_blacklist(deduped, blacklist)
-            candidate_digests = [digest for _, digest, _ in deduped]
-            metadata = self.metadata_index.search(candidate_digests, predicates)
-            filtered_rows = [row for row in deduped if row[1] in metadata]
-
-            if len(filtered_rows) >= target_results:
-                break
-
-            if current_k >= self._index_total_entries():
-                break
-
-            current_k = min(self._index_total_entries(), current_k * 2)
-
-        return filtered_rows[:target_results], metadata, current_k
-
 
 class HybridKeywordMetadataIndex(AbstractHybridMetadataIndex):
     def __init__(
         self, keyword_index: AbstractKeywordIndex, metadata_index: AbstractMetadataIndex
     ):
-        super().__init__(metadata_index=metadata_index)
+        super().__init__(keyword_index, metadata_index)
         self.keyword_index = keyword_index
-
-    def _index_total_entries(self) -> int:
-        return self.keyword_index.total_entries()
 
     def _run_prefilter(
         self,
@@ -309,35 +283,8 @@ class HybridKeywordMetadataIndex(AbstractHybridMetadataIndex):
         candidates,
     ):
         return self._search_candidates(
-            self.keyword_index, query_text, predicates, target_results, candidates
+            query_text, predicates, target_results, candidates
         )
-
-    def _run_postfilter(
-        self, query_text, predicates, target_results, blacklist, selectivity
-    ):
-        safe_selectivity = max(selectivity, 1e-6)
-        current_k = int(math.ceil(target_results * (1.0 / safe_selectivity)))
-
-        filtered_rows = []
-        metadata = {}
-
-        while len(filtered_rows) < target_results:
-            distances, digests, pages = self.keyword_index.search(query_text, current_k)
-            deduped = self.deduplicate_by_digest(distances, digests, pages)
-            deduped = self._apply_blacklist(deduped, blacklist)
-            candidate_digests = [digest for _, digest, _ in deduped]
-            metadata = self.metadata_index.search(candidate_digests, predicates)
-            filtered_rows = [row for row in deduped if row[1] in metadata]
-
-            if len(filtered_rows) >= target_results:
-                break
-            # Fewer pages than asked for means no more match.
-            if len(digests) < current_k or current_k >= self._index_total_entries():
-                break
-
-            current_k = min(self._index_total_entries(), current_k * 2)
-
-        return filtered_rows[:target_results], metadata, current_k
 
 
 class HybridIndex(AbstractIndex):

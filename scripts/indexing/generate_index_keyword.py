@@ -136,6 +136,9 @@ def main():
             times["keyword_indexing_time"] += time.time() - start
             logging.info(f"{entries} pages indexed; seconds so far: {times}")
 
+    if isinstance(index, TantivyKeywordIndex):
+        index.save_page_digests()
+
     start = time.time()
     data_loader.upload_directory(local_index, remote_dm.index_keyword_directory)
     times["upload"] = time.time() - start
