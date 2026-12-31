@@ -163,6 +163,10 @@ class AbstractHybridMetadataIndex(AbstractIndex, ABC):
 
 
 class HybridVectorMetadataIndex(AbstractHybridMetadataIndex):
+    # A filter's matches are listed before a vector search (see _run_postfilter) if
+    # there are at most this many for each result the search would need otherwise.
+    MAX_CRAWLS_LISTED_PER_RESULT = 5000
+
     def __init__(
         self,
         vector_index: AbstractVectorIndex,
@@ -201,6 +205,24 @@ class HybridVectorMetadataIndex(AbstractHybridMetadataIndex):
         metadata = self.metadata_index.search(selected_digests, predicates)
         return selected_rows, metadata, len(digests)
 
+    def _run_filtered_search(
+        self, query_embedding, predicates, target_results, candidates
+    ):
+        current_k = target_results
+        while True:
+            distances, digests, pages = self.vector_index.search_filtered(
+                query_embedding, current_k, candidates
+            )
+            deduped = self.deduplicate_by_digest(distances, digests, pages)
+            metadata = self.metadata_index.search(
+                [digest for _, digest, _ in deduped], predicates
+            )
+            filtered_rows = [row for row in deduped if row[1] in metadata]
+            # Fewer pages than asked for means there are no more to find.
+            if len(filtered_rows) >= target_results or len(digests) < current_k:
+                return filtered_rows[:target_results], metadata, current_k
+            current_k *= 2
+
     def _run_postfilter(
         self,
         query_embedding,
@@ -211,6 +233,24 @@ class HybridVectorMetadataIndex(AbstractHybridMetadataIndex):
     ):
         safe_selectivity = max(selectivity, 1e-6)
         current_k = int(math.ceil(target_results * (1.0 / safe_selectivity)))
+
+        # Searching for current_k results reads many vectors from disk for each
+        # one, most of them only to be filtered out. Unless the filter matches too
+        # much to list, list what it matches and read only those vectors.
+        matching_crawls = safe_selectivity * self._metadata_size()
+        if (
+            predicates
+            and hasattr(self.vector_index, "search_filtered")
+            and matching_crawls <= self.MAX_CRAWLS_LISTED_PER_RESULT * current_k
+        ):
+            candidates = self.metadata_index.get_candidate_digests(predicates)
+            return self._run_filtered_search(
+                query_embedding,
+                predicates,
+                target_results,
+                candidates.difference(blacklist),
+            )
+
         filtered_rows = []
         metadata = {}
 

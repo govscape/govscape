@@ -1,5 +1,6 @@
 import contextlib
 import logging
+import math
 import os
 import pickle as pkl
 import shutil
@@ -8,6 +9,7 @@ import sys
 import types
 from abc import ABC, abstractmethod
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
@@ -440,6 +442,9 @@ class IVFPQDiskIndex(AbstractVectorIndex):
     # the exact top 10, against 86% with 100 candidates.
     REFINE_FACTOR = 50
     MIN_CANDIDATES = 1000
+    # Vectors are read from disk this many at a time: they're scattered across the
+    # file, and a disk serves many small reads at once.
+    READ_THREADS = 32
 
     def __init__(
         self,
@@ -694,18 +699,27 @@ class IVFPQDiskIndex(AbstractVectorIndex):
         self.index = faiss.read_index(
             saved, faiss.IO_FLAG_ONDISK_SAME_DIR | faiss.IO_FLAG_READ_ONLY
         )
-        self.d, self.ntotal = d, ntotal = self.index.d, self.index.ntotal
-        self.vectors = np.memmap(
-            self._path(VECTORS_FILE), dtype=np.float16, mode="r", shape=(ntotal, d)
-        )
+        self.d, self.ntotal = self.index.d, self.index.ntotal
+        shape = (self.ntotal,)
+        self.vectors_file = open(self._path(VECTORS_FILE), "rb", buffering=0)  # noqa: SIM115
+        os.posix_fadvise(self.vectors_file.fileno(), 0, 0, os.POSIX_FADV_RANDOM)
         # Rows -> PDFs: each row's PDF (an index into digests) and page.
         self.row_digests = np.memmap(
-            self._path(ROW_DIGESTS_FILE), dtype=np.uint32, mode="r", shape=(ntotal,)
+            self._path(ROW_DIGESTS_FILE),
+            dtype=np.uint32,
+            mode="r",
+            shape=shape,
         )
         self.row_pages = np.memmap(
-            self._path(ROW_PAGES_FILE), dtype=np.uint32, mode="r", shape=(ntotal,)
+            self._path(ROW_PAGES_FILE), dtype=np.uint32, mode="r", shape=shape
         )
         self.digests = np.load(self._path("digests.npy"), mmap_mode="r")
+        # search_filtered() looks up many candidates' PDFs at random, so have the OS
+        # cache these files (about 7 GB for 1.2 billion pages) up front.
+        for name in (ROW_DIGESTS_FILE, "digests.npy"):
+            with open(self._path(name), "rb", buffering=0) as f:
+                while f.read(1 << 23):
+                    pass
         # Opened on first use, in each server worker.
         self.digest_rows = KVStore(self._path(DIGEST_ROWS_DB))
 
@@ -717,20 +731,56 @@ class IVFPQDiskIndex(AbstractVectorIndex):
         digests = self.digests[self.row_digests[rows]]
         return [d.decode() for d in digests], [str(p) for p in self.row_pages[rows]]
 
-    def search(self, query_vector, k):
-        query = np.asarray(query_vector, dtype=np.float32).reshape(1, -1)
-        n_candidates = min(
-            max(k * self.REFINE_FACTOR, self.MIN_CANDIDATES), self.total_entries()
-        )
-        _, ids = self.index.search(query, n_candidates)
-        # Sorted, so the rerank reads the vector file in order.
-        rows = np.sort(ids[0][ids[0] >= 0])
+    def _read_vectors(self, rows: np.ndarray) -> np.ndarray:
+        assert self.d is not None
+        fd, size = self.vectors_file.fileno(), self.d * np.dtype(np.float16).itemsize
+
+        def read(chunk):
+            return b"".join(os.pread(fd, size, row * size) for row in chunk.tolist())
+
+        # The threads last one call, as threads don't survive the server's fork.
+        with ThreadPoolExecutor(self.READ_THREADS) as pool:
+            data = b"".join(pool.map(read, np.array_split(rows, len(rows) // 16 + 1)))
+        vectors = np.frombuffer(data, dtype=np.float16).reshape(len(rows), self.d)
+        return vectors.astype(np.float32)
+
+    def _candidates_to_rerank(self, k: int) -> int:
+        return max(k * self.REFINE_FACTOR, self.MIN_CANDIDATES)
+
+    def _rerank(self, query: np.ndarray, rows: np.ndarray, k: int):
         if not len(rows):
             return np.empty(0, dtype=np.float32), [], []
-        distances = ((self.vectors[rows].astype(np.float32) - query) ** 2).sum(axis=1)
+        distances = ((self._read_vectors(rows) - query) ** 2).sum(axis=1)
         best = np.argsort(distances)[:k]
         digests, pages = self._rows_to_results(rows[best])
         return distances[best], digests, pages
+
+    def search(self, query_vector, k):
+        query = np.asarray(query_vector, dtype=np.float32).reshape(1, -1)
+        n_candidates = min(self._candidates_to_rerank(k), self.total_entries())
+        _, ids = self.index.search(query, n_candidates)
+        return self._rerank(query, ids[0][ids[0] >= 0], k)
+
+    def search_filtered(self, query_vector, k, allowed_names):
+        """Search for up to k results among allowed_names' pages, reading only
+        their vectors. Fewer than k if the clusters searched have no more."""
+        query = np.asarray(query_vector, dtype=np.float32).reshape(1, -1)
+        if not allowed_names:
+            return self._rerank(query, np.empty(0, dtype=np.int64), k)
+        n_rerank = self._candidates_to_rerank(k)
+        # Enough candidates to expect n_rerank of them to be allowed.
+        n_candidates = math.ceil(n_rerank * len(self.digests) / len(allowed_names))
+        while True:
+            n_candidates = min(n_candidates, self.total_entries())
+            _, ids = self.index.search(query, n_candidates)
+            rows = ids[0][ids[0] >= 0]
+            pdfs, row_pdfs = np.unique(self.row_digests[rows], return_inverse=True)
+            allowed = [d.decode() in allowed_names for d in self.digests[pdfs].tolist()]
+            allowed_rows = rows[np.array(allowed, dtype=bool)[row_pdfs]]
+            exhausted = len(rows) < n_candidates or n_candidates == self.total_entries()
+            if len(allowed_rows) >= k or exhausted:
+                return self._rerank(query, allowed_rows[:n_rerank], k)
+            n_candidates *= 2
 
     def get_vectors_for_digests(self, candidate_digests):
         values = self.digest_rows.get_many(str(d).encode() for d in candidate_digests)
@@ -739,4 +789,4 @@ class IVFPQDiskIndex(AbstractVectorIndex):
             return np.empty((0, 0), dtype=np.float32), [], []
         all_rows = np.sort(np.concatenate(rows))
         digests, pages = self._rows_to_results(all_rows)
-        return self.vectors[all_rows].astype(np.float32), digests, pages
+        return self._read_vectors(all_rows), digests, pages

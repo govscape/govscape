@@ -345,3 +345,92 @@ def test_hybrid_uses_postfilter_without_predicates():
     assert state.prefilter_cost <= state.postfilter_cost
     assert state.strategy == "postfilter"
     assert [name for _, name, _ in rows] == ["doc_1.pdf", "doc_2.pdf"]
+
+
+class FilteredSearchVectorIndex:
+    """50 pages each of PDFs 0 to 999, in order of distance."""
+
+    def __init__(self):
+        self.pages = [(f"doc_{i // 50}.pdf", str(i % 50)) for i in range(50_000)]
+        self.search_calls = []
+        self.search_filtered_calls = []
+
+    def _results(self, pages):
+        names = [name for name, _ in pages]
+        return np.arange(len(pages)), names, [page for _, page in pages]
+
+    def search(self, _query, k):
+        self.search_calls.append(k)
+        return self._results(self.pages[:k])
+
+    def search_filtered(self, _query, k, allowed_names):
+        self.search_filtered_calls.append((k, set(allowed_names)))
+        return self._results([p for p in self.pages if p[0] in allowed_names][:k])
+
+    def total_entries(self):
+        return len(self.pages)
+
+
+class ListedMetadataIndex(BroadMetadataIndex):
+    def __init__(self, docs, selectivity, crawls):
+        self.docs = docs
+        self.selectivity = selectivity
+        self.crawls = crawls
+
+    def estimate_selectivity(self, predicates=None):
+        return self.selectivity if predicates else 1.0
+
+    def total_entries(self):
+        return self.crawls
+
+    def search(self, pdf_names, _predicates=None):
+        return {name: [{}] for name in pdf_names if name in self.docs}
+
+
+def _filtered_vector_search(metadata_index, target_results, blacklist=None):
+    vector_index = FilteredSearchVectorIndex()
+    hybrid = HybridVectorMetadataIndex(vector_index, metadata_index)
+    rows, _, state = hybrid.search(
+        np.ones(4, dtype=np.float32),
+        [EqualityPredicate("sub_domain", "epa.gov")],
+        target_results,
+        blacklist=blacklist,
+    )
+    assert state.strategy == "postfilter"
+    return [name for _, name, _ in rows], vector_index
+
+
+def test_vector_hybrid_lists_matches_before_searching():
+    docs = {f"doc_{i}.pdf" for i in range(0, 1000, 100)}
+    metadata_index = ListedMetadataIndex(docs, selectivity=0.01, crawls=1_000_000)
+
+    names, vector_index = _filtered_vector_search(
+        metadata_index, target_results=3, blacklist={"doc_100.pdf"}
+    )
+
+    # Searched again for more pages until they're from enough PDFs.
+    assert names == ["doc_0.pdf", "doc_200.pdf", "doc_300.pdf"]
+    allowed = docs - {"doc_100.pdf"}
+    calls = vector_index.search_filtered_calls
+    assert calls == [(k, allowed) for k in [3, 6, 12, 24, 48, 96, 192]]
+    assert vector_index.search_calls == []
+
+
+def test_vector_hybrid_stops_when_filter_matches_too_few():
+    docs = {"doc_5.pdf", "doc_9.pdf"}
+    metadata_index = ListedMetadataIndex(docs, selectivity=0.01, crawls=1_000_000)
+
+    names, vector_index = _filtered_vector_search(metadata_index, target_results=3)
+
+    assert names == ["doc_5.pdf", "doc_9.pdf"]
+    assert vector_index.search_filtered_calls[-1][0] == 192
+
+
+def test_vector_hybrid_does_not_list_broad_filters():
+    docs = {f"doc_{i}.pdf" for i in range(500)}
+    metadata_index = ListedMetadataIndex(docs, selectivity=0.5, crawls=1_000_000)
+
+    names, vector_index = _filtered_vector_search(metadata_index, target_results=3)
+
+    assert names == ["doc_0.pdf", "doc_1.pdf", "doc_2.pdf"]
+    assert vector_index.search_filtered_calls == []
