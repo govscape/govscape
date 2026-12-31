@@ -144,19 +144,23 @@ class AbstractMetadataIndex(AbstractIndex, ABC):
         return self._read_connection().execute(query, params).fetchone()[0]
 
     def _filter_sql(self, columns, predicates) -> tuple[str, list]:
-        """One query for what matches all predicates, from each field's own table."""
-        tables: dict[str, tuple[list[str], list]] = {}
+        """One query for the crawls that match all predicates, from each field's own
+        table. A crawl has the same rowid in each: see add_batch()."""
+        tables: list[str] = []
+        where: list[str] = []
+        params: list = []
         for predicate in predicates:
-            table, clauses, params = self._predicate_sql(predicate)
-            table_clauses, table_params = tables.setdefault(table, ([], []))
-            table_clauses += clauses
-            table_params += params
-        query = " INTERSECT ".join(
-            f"SELECT {columns} FROM {table}"
-            + (" WHERE " + " AND ".join(clauses) if clauses else "")
-            for table, (clauses, _) in tables.items()
-        )
-        return query, [param for _, params in tables.values() for param in params]
+            table, clauses, clause_params = self._predicate_sql(predicate)
+            if table not in tables:
+                tables.append(table)
+            where += clauses
+            params += clause_params
+        query = f"SELECT {columns} FROM {tables[0]}"
+        for table in tables[1:]:
+            query += f" JOIN {table} ON {table}.rowid = {tables[0]}.rowid"
+        if where:
+            query += " WHERE " + " AND ".join(where)
+        return query, params
 
     def _crawls_by_date(self) -> dict[str, int]:
         # Counted once, by load_index(): it reads every crawl's date.
@@ -177,7 +181,8 @@ class AbstractMetadataIndex(AbstractIndex, ABC):
         """Return distinct digests that satisfy all predicates."""
         if not predicates:
             return set()
-        query, params = self._filter_sql("DISTINCT digest", predicates)
+        table, _, _ = self._predicate_sql(predicates[0])
+        query, params = self._filter_sql(f"DISTINCT {table}.digest", predicates)
         return {
             row[0] for row in self._read_connection().execute(query, params).fetchall()
         }
@@ -321,9 +326,7 @@ class SQLiteMetadataIndex(AbstractMetadataIndex):
         )
 
         sub_domain_rows = [
-            (md.get("digest", ""), md.get("sub_domain", ""))
-            for md in metadata_dicts
-            if md.get("digest") and md.get("sub_domain") is not None
+            (md.get("digest", ""), md.get("sub_domain", "")) for md in metadata_dicts
         ]
         if sub_domain_rows:
             self.cursor.executemany(
@@ -334,7 +337,6 @@ class SQLiteMetadataIndex(AbstractMetadataIndex):
         crawl_date_rows = [
             (md.get("digest", ""), self._normalize_crawl_date(md.get("crawl_date", "")))
             for md in metadata_dicts
-            if md.get("digest") and md.get("crawl_date") is not None
         ]
         if crawl_date_rows:
             self.cursor.executemany(
@@ -556,7 +558,6 @@ class DuckDBMetadataIndex(AbstractMetadataIndex):
         sub_domain_rows = [
             {"digest": md.get("digest", ""), "sub_domain": md.get("sub_domain", "")}
             for md in metadata_dicts
-            if md.get("digest") and md.get("sub_domain") is not None
         ]
         if sub_domain_rows:
             tbl = pa.Table.from_pylist(sub_domain_rows)
@@ -572,7 +573,6 @@ class DuckDBMetadataIndex(AbstractMetadataIndex):
                 "crawl_date": self._normalize_crawl_date(md.get("crawl_date", "")),
             }
             for md in metadata_dicts
-            if md.get("digest") and md.get("crawl_date") is not None
         ]
         if crawl_date_rows:
             tbl = pa.Table.from_pylist(crawl_date_rows)
