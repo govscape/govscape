@@ -39,7 +39,7 @@ variable "data_volume_gb" {
 variable "data_volume_iops" {
   description = "Data volume IOPS; reranking vector search results reads ~1,000 vectors per query at random"
   type        = number
-  default     = 6000
+  default     = 12000
 }
 
 variable "data_volume_throughput" {
