@@ -8,6 +8,12 @@ variable "app_image" {
   type        = string
 }
 
+variable "app_images" {
+  description = "Docker images for particular indexes, e.g. { keyword = \"ghcr.io/govscape/govscape:sha-<commit>\" }, so that a builder can be added without replacing those that are running; the others use app_image"
+  type        = map(string)
+  default     = {}
+}
+
 variable "indexes" {
   description = "Indexes to build, each on its own instance, concurrently: any of txt (text vectors), img_pg (page image vectors), keyword and metadata"
   type        = list(string)
