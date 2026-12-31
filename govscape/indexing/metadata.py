@@ -115,25 +115,48 @@ class AbstractMetadataIndex(AbstractIndex, ABC):
         total = self.total_entries()
         if total <= 0:
             return 0.0
-        selectivity = 1.0
+        # A start and an end date are two predicates, but they aren't independent.
+        by_field: dict[str, list[Predicate]] = {}
         for predicate in predicates:
-            selectivity *= self._count_crawls(predicate) / total
+            by_field.setdefault(predicate.field_name, []).append(predicate)
+        selectivity = 1.0
+        for field_predicates in by_field.values():
+            selectivity *= self._count_crawls(field_predicates) / total
         return max(0.0, min(1.0, selectivity))
 
-    def _count_crawls(self, predicate) -> int:
-        table, clauses, params = self._predicate_sql(predicate)
-        if isinstance(predicate, RangePredicate):
-            low, high = (
-                None if value is None else self._normalize_crawl_date(str(value))
-                for value in (predicate.min_val, predicate.max_val)
+    def _count_crawls(self, predicates) -> int:
+        """Count the crawls that match all of one field's predicates."""
+        if all(isinstance(predicate, RangePredicate) for predicate in predicates):
+            lows, highs = (
+                [self._normalize_crawl_date(str(v)) for v in values if v is not None]
+                for values in (
+                    [p.min_val for p in predicates],
+                    [p.max_val for p in predicates],
+                )
             )
             return sum(
                 count
                 for date, count in self._crawls_by_date().items()
-                if (low is None or date >= low) and (high is None or date <= high)
+                if all(date >= low for low in lows)
+                and all(date <= high for high in highs)
             )
-        query = f"SELECT COUNT(*) FROM {table} WHERE " + " AND ".join(clauses)
+        query, params = self._filter_sql("COUNT(*)", predicates)
         return self._read_connection().execute(query, params).fetchone()[0]
+
+    def _filter_sql(self, columns, predicates) -> tuple[str, list]:
+        """One query for what matches all predicates, from each field's own table."""
+        tables: dict[str, tuple[list[str], list]] = {}
+        for predicate in predicates:
+            table, clauses, params = self._predicate_sql(predicate)
+            table_clauses, table_params = tables.setdefault(table, ([], []))
+            table_clauses += clauses
+            table_params += params
+        query = " INTERSECT ".join(
+            f"SELECT {columns} FROM {table}"
+            + (" WHERE " + " AND ".join(clauses) if clauses else "")
+            for table, (clauses, _) in tables.items()
+        )
+        return query, [param for _, params in tables.values() for param in params]
 
     def _crawls_by_date(self) -> dict[str, int]:
         # Counted once, by load_index(): it reads every crawl's date.
@@ -148,11 +171,16 @@ class AbstractMetadataIndex(AbstractIndex, ABC):
             )
         return self._crawls_per_date
 
-    @abstractmethod
     def get_candidate_digests(
         self, predicates: list[Predicate] | None = None
     ) -> set[str]:
         """Return distinct digests that satisfy all predicates."""
+        if not predicates:
+            return set()
+        query, params = self._filter_sql("DISTINCT digest", predicates)
+        return {
+            row[0] for row in self._read_connection().execute(query, params).fetchall()
+        }
 
     @staticmethod
     def _normalize_crawl_date(date_str: str) -> str:
@@ -219,15 +247,6 @@ class SQLiteMetadataIndex(AbstractMetadataIndex):
             self._local.conn = conn
             self._local.pid = os.getpid()
         return conn
-
-    def _query_digests_for_predicate(self, predicate):
-        table, clauses, params = self._predicate_sql(predicate)
-        query = f"SELECT DISTINCT digest FROM {table}"
-        if clauses:
-            query += " WHERE " + " AND ".join(clauses)
-        cursor = self._read_connection().cursor()
-        cursor.execute(query, params)
-        return {row[0] for row in cursor.fetchall()}
 
     def build_index(self):
         if not os.path.exists(self.index_metadata_directory):
@@ -415,21 +434,6 @@ class SQLiteMetadataIndex(AbstractMetadataIndex):
             self.load_index()
         return self._total_entries
 
-    def get_candidate_digests(
-        self, predicates: list[Predicate] | None = None
-    ) -> set[str]:
-        if not predicates:
-            return set()
-        candidate_sets = [
-            self._query_digests_for_predicate(predicate) for predicate in predicates
-        ]
-        if not candidate_sets:
-            return set()
-        candidates = candidate_sets[0]
-        for candidate_set in candidate_sets[1:]:
-            candidates = candidates.intersection(candidate_set)
-        return candidates
-
 
 class DuckDBMetadataIndex(AbstractMetadataIndex):
     def __init__(self, index_metadata_directory):
@@ -471,15 +475,6 @@ class DuckDBMetadataIndex(AbstractMetadataIndex):
             raise TypeError(f"Unsupported predicate type: {type(predicate)}")
 
         return table, clauses, params
-
-    def _query_digests_for_predicate(self, predicate):
-        table, clauses, params = self._predicate_sql(predicate)
-        query = f"SELECT DISTINCT digest FROM {table}"
-        if clauses:
-            query += " WHERE " + " AND ".join(clauses)
-        return {
-            row[0] for row in self._read_connection().execute(query, params).fetchall()
-        }
 
     def _connect(self):
         if self.conn is None:
@@ -674,18 +669,3 @@ class DuckDBMetadataIndex(AbstractMetadataIndex):
         if self._total_entries == -1:
             self.load_index()
         return self._total_entries
-
-    def get_candidate_digests(
-        self, predicates: list[Predicate] | None = None
-    ) -> set[str]:
-        if not predicates:
-            return set()
-        candidate_sets = [
-            self._query_digests_for_predicate(predicate) for predicate in predicates
-        ]
-        if not candidate_sets:
-            return set()
-        candidates = candidate_sets[0]
-        for candidate_set in candidate_sets[1:]:
-            candidates = candidates.intersection(candidate_set)
-        return candidates
