@@ -184,6 +184,26 @@ def test_predicates_are_combined(index, predicates, selectivity, digests):
     assert index.get_candidate_digests(predicates) == digests
 
 
+def test_predicates_match_the_same_crawl(index):
+    # Crawls without a digest or website keep the tables' rows in step.
+    index.add_batch(
+        [
+            {"crawl_date": "20250101", "sub_domain": "epa.gov"},
+            {"crawl_date": "20250101", "digest": "no_site.pdf", "sub_domain": None},
+            {"crawl_date": "20250101", "digest": "new.pdf", "sub_domain": "nps.gov"},
+            {"crawl_date": "20210101", "digest": "new.pdf", "sub_domain": "epa.gov"},
+        ]
+    )
+    nps, epa = (
+        EqualityPredicate("sub_domain", site) for site in ("nps.gov", "epa.gov")
+    )
+    since_2025 = _dates("20250101", "20251231")
+    assert index.get_candidate_digests([nps, *since_2025]) == {"new.pdf"}
+    assert index.get_candidate_digests([*since_2025, nps]) == {"new.pdf"}
+    # new.pdf was on epa.gov, but not then.
+    assert "new.pdf" not in index.get_candidate_digests([epa, *since_2025])
+
+
 def test_selectivity_includes_added_crawls(index):
     after_2023 = [RangePredicate("crawl_date", min_val="20230101")]
     assert index.estimate_selectivity(after_2023) == pytest.approx(3 / 5)
