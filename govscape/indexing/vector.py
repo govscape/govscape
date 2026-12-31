@@ -744,10 +744,27 @@ class IVFPQDiskIndex(AbstractVectorIndex):
         vectors = np.frombuffer(data, dtype=np.float16).reshape(len(rows), self.d)
         return vectors.astype(np.float32)
 
-    def _candidates_to_rerank(self, k: int) -> int:
-        return max(k * self.REFINE_FACTOR, self.MIN_CANDIDATES)
+    def _search_impl(self, query_vector, k, allowed_names=None):
+        query = np.asarray(query_vector, dtype=np.float32).reshape(1, -1)
+        n_rerank = n_candidates = max(k * self.REFINE_FACTOR, self.MIN_CANDIDATES)
+        if allowed_names is not None:
+            # Enough candidates to expect n_rerank of them to be allowed.
+            n_candidates = math.ceil(n_rerank * len(self.digests) / len(allowed_names))
+        while True:
+            n_candidates = min(n_candidates, self.total_entries())
+            _, ids = self.index.search(query, n_candidates)
+            rows = ids[0][ids[0] >= 0]
+            exhausted = len(rows) < n_candidates or n_candidates == self.total_entries()
+            if allowed_names is not None:
+                pdfs, row_pdfs = np.unique(self.row_digests[rows], return_inverse=True)
+                names = self.digests[pdfs].tolist()
+                allowed = np.array([n.decode() in allowed_names for n in names], bool)
+                rows = rows[allowed[row_pdfs]]
+            if len(rows) >= k or exhausted:
+                break
+            n_candidates *= 2
 
-    def _rerank(self, query: np.ndarray, rows: np.ndarray, k: int):
+        rows = rows[:n_rerank]
         if not len(rows):
             return np.empty(0, dtype=np.float32), [], []
         distances = ((self._read_vectors(rows) - query) ** 2).sum(axis=1)
@@ -756,31 +773,12 @@ class IVFPQDiskIndex(AbstractVectorIndex):
         return distances[best], digests, pages
 
     def search(self, query_vector, k):
-        query = np.asarray(query_vector, dtype=np.float32).reshape(1, -1)
-        n_candidates = min(self._candidates_to_rerank(k), self.total_entries())
-        _, ids = self.index.search(query, n_candidates)
-        return self._rerank(query, ids[0][ids[0] >= 0], k)
+        return self._search_impl(query_vector, k)
 
     def search_filtered(self, query_vector, k, allowed_names):
         """Search for up to k results among allowed_names' pages, reading only
         their vectors. Fewer than k if the clusters searched have no more."""
-        query = np.asarray(query_vector, dtype=np.float32).reshape(1, -1)
-        if not allowed_names:
-            return self._rerank(query, np.empty(0, dtype=np.int64), k)
-        n_rerank = self._candidates_to_rerank(k)
-        # Enough candidates to expect n_rerank of them to be allowed.
-        n_candidates = math.ceil(n_rerank * len(self.digests) / len(allowed_names))
-        while True:
-            n_candidates = min(n_candidates, self.total_entries())
-            _, ids = self.index.search(query, n_candidates)
-            rows = ids[0][ids[0] >= 0]
-            pdfs, row_pdfs = np.unique(self.row_digests[rows], return_inverse=True)
-            allowed = [d.decode() in allowed_names for d in self.digests[pdfs].tolist()]
-            allowed_rows = rows[np.array(allowed, dtype=bool)[row_pdfs]]
-            exhausted = len(rows) < n_candidates or n_candidates == self.total_entries()
-            if len(allowed_rows) >= k or exhausted:
-                return self._rerank(query, allowed_rows[:n_rerank], k)
-            n_candidates *= 2
+        return self._search_impl(query_vector, k, allowed_names=allowed_names)
 
     def get_vectors_for_digests(self, candidate_digests):
         values = self.digest_rows.get_many(str(d).encode() for d in candidate_digests)

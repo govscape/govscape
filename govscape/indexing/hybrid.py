@@ -93,6 +93,39 @@ class AbstractHybridMetadataIndex(AbstractIndex, ABC):
     def total_entries(self) -> int:
         return self._index_total_entries()
 
+    def _search_candidates(self, index, query, predicates, target_results, candidates):
+        """Search only the candidate PDFs, with the index's search_filtered()."""
+        if not candidates:
+            return [], {}, 0
+
+        current_k = max(1, target_results)
+        filtered_rows = []
+        metadata = {}
+
+        # Since we cannot know in advance how many results will remain after
+        # deduplication, we still need a loop.
+        while len(filtered_rows) < target_results:
+            distances, digests, pages = index.search_filtered(
+                query,
+                current_k,
+                candidates,
+            )
+            # Keep document-level uniqueness in ranking output.
+            deduped = self.deduplicate_by_digest(distances, digests, pages)
+            candidate_digests = [digest for _, digest, _ in deduped]
+            metadata = self.metadata_index.search(candidate_digests, predicates)
+            filtered_rows = [row for row in deduped if row[1] in metadata]
+
+            if len(filtered_rows) >= target_results:
+                break
+            # Fewer pages than asked for means no more match.
+            if len(digests) < current_k or current_k >= self._index_total_entries():
+                break
+
+            current_k = min(self._index_total_entries(), current_k * 2)
+
+        return filtered_rows[:target_results], metadata, current_k
+
     @abstractmethod
     def _run_prefilter(
         self,
@@ -205,24 +238,6 @@ class HybridVectorMetadataIndex(AbstractHybridMetadataIndex):
         metadata = self.metadata_index.search(selected_digests, predicates)
         return selected_rows, metadata, len(digests)
 
-    def _run_filtered_search(
-        self, query_embedding, predicates, target_results, candidates
-    ):
-        current_k = target_results
-        while True:
-            distances, digests, pages = self.vector_index.search_filtered(
-                query_embedding, current_k, candidates
-            )
-            deduped = self.deduplicate_by_digest(distances, digests, pages)
-            metadata = self.metadata_index.search(
-                [digest for _, digest, _ in deduped], predicates
-            )
-            filtered_rows = [row for row in deduped if row[1] in metadata]
-            # Fewer pages than asked for means there are no more to find.
-            if len(filtered_rows) >= target_results or len(digests) < current_k:
-                return filtered_rows[:target_results], metadata, current_k
-            current_k *= 2
-
     def _run_postfilter(
         self,
         query_embedding,
@@ -244,7 +259,8 @@ class HybridVectorMetadataIndex(AbstractHybridMetadataIndex):
             and matching_crawls <= self.MAX_CRAWLS_LISTED_PER_RESULT * current_k
         ):
             candidates = self.metadata_index.get_candidate_digests(predicates)
-            return self._run_filtered_search(
+            return self._search_candidates(
+                self.vector_index,
                 query_embedding,
                 predicates,
                 target_results,
@@ -292,36 +308,9 @@ class HybridKeywordMetadataIndex(AbstractHybridMetadataIndex):
         target_results,
         candidates,
     ):
-        if not candidates:
-            return [], {}, 0
-
-        current_k = max(1, target_results)
-        filtered_rows = []
-        metadata = {}
-
-        # Since we cannot know in advance how many results will remain after
-        # deduplication, we still need a loop for keyword prefiltering.
-        while len(filtered_rows) < target_results:
-            distances, digests, pages = self.keyword_index.search_filtered(
-                query_text,
-                current_k,
-                candidates,
-            )
-            # Keep document-level uniqueness in ranking output.
-            deduped = self.deduplicate_by_digest(distances, digests, pages)
-            candidate_digests = [digest for _, digest, _ in deduped]
-            metadata = self.metadata_index.search(candidate_digests, predicates)
-            filtered_rows = [row for row in deduped if row[1] in metadata]
-
-            if len(filtered_rows) >= target_results:
-                break
-            # Fewer pages than asked for means no more match.
-            if len(digests) < current_k or current_k >= self._index_total_entries():
-                break
-
-            current_k = min(self._index_total_entries(), current_k * 2)
-
-        return filtered_rows[:target_results], metadata, current_k
+        return self._search_candidates(
+            self.keyword_index, query_text, predicates, target_results, candidates
+        )
 
     def _run_postfilter(
         self, query_text, predicates, target_results, blacklist, selectivity

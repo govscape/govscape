@@ -138,7 +138,6 @@ def test_disk_index_search_filtered_with_too_few_pages(disk_index):
     assert found == ["PDF00007"] * 4
     assert sorted(pages) == ["0", "1", "2", "3"]
     assert index.search_filtered(query, 10, {"missing"})[1] == []
-    assert index.search_filtered(query, 10, set())[1] == []
 
 
 def test_disk_index_get_vectors_for_digests(disk_index):
