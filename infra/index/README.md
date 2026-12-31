@@ -58,6 +58,11 @@ tofu apply \
   -var app_image=ghcr.io/govscape/govscape:sha-<commit>
 ```
 
+`prod-serving.tfvars` holds the settings of the `prod-serving` builds; while those
+are running, use `-var-file=prod-serving.tfvars` instead, since other values can
+replace the builders. To add a builder with a newer image without replacing the
+running ones, set its image in `app_images`.
+
 Build only some indexes with e.g. `-var 'indexes=["keyword"]'`, give an index a
 different instance with e.g. `-var 'instance_types={ txt = "g6.4xlarge" }'`, and
 pass the IVF-PQ build options with e.g. `-var 'ivfpq_args=--nlist 65536'`. For a

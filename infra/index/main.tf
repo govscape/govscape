@@ -59,6 +59,11 @@ provider "aws" {
       ManagedBy = "opentofu"
     }
   }
+
+  # The Deep Learning AMI tags its own instance, and asks that the tag be kept.
+  ignore_tags {
+    key_prefixes = ["aws-dlami-"]
+  }
 }
 
 # Builders without a GPU run plain Amazon Linux 2023, with Docker installed at
@@ -184,7 +189,7 @@ resource "aws_instance" "builder" {
   }
 
   user_data = templatefile("${path.module}/templates/cloud-init.yaml.tftpl", {
-    app_image       = var.app_image
+    app_image       = lookup(var.app_images, each.key, var.app_image)
     log_group       = aws_cloudwatch_log_group.builder.name
     region          = local.region
     remote_data_dir = var.remote_data_dir
