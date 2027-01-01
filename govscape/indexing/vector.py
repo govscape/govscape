@@ -440,11 +440,11 @@ class IVFPQDiskIndex(AbstractVectorIndex):
     stopped) are discarded.
     """
 
-    # PQ candidates per result, reranked with the exact (float16) vectors. On the
-    # 156k-page pilot (2,048 lists), 1,000 candidates and nprobe 128 found 98% of
-    # the exact top 10, against 86% with 100 candidates.
+    # PQ candidates per result, reranked with the exact (float16) vectors. On 1.2B
+    # pages, 4,000 candidates and nprobe 128 found 14 (images) and 19 (text) of the
+    # best 20 results that much wider searches found, against 9 and 18 with 1,000.
     REFINE_FACTOR = 50
-    MIN_CANDIDATES = 1000
+    MIN_CANDIDATES = 4000
     # Vectors are read from disk this many at a time: they're scattered across the
     # file, and a disk serves many small reads at once.
     READ_THREADS = 32

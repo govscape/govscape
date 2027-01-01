@@ -105,7 +105,7 @@ def test_disk_index_search(disk_index):
 
     distances, found, pages = index.search(query, 5)
 
-    # 1,000 of the 6,000 pages are reranked, which the closest are surely among.
+    # 4,000 of the 6,000 pages are reranked, which the closest are surely among.
     nearest = _exact_order(vectors, query, list(range(6000)))[:5]
     assert found == [digests[row] for row in nearest]
     assert pages == [str(row % 4) for row in nearest]
