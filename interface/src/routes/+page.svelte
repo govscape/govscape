@@ -32,16 +32,16 @@
 </script>
 
 <svelte:head>
-  <title>GovScape - Search 10+ Million Government PDFs</title>
+  <title>GovScape - Search 70+ Million Government PDFs</title>
 </svelte:head>
 
 <main>
   <div class="title-container">
     <h1>
       {#if isSmallScreen}
-        Search 10+ Million PDFs across<br /><TypingEffect words={govDomains} />
+        Search 70+ Million PDFs across<br /><TypingEffect words={govDomains} />
       {:else}
-        Search 10+ Million PDFs across <TypingEffect words={govDomains} />
+        Search 70+ Million PDFs across <TypingEffect words={govDomains} />
       {/if}
     </h1>
   </div>
