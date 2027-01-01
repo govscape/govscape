@@ -13,16 +13,16 @@
         What is GovScape, and how does it work?
       </summary>
       <div class="content">
-        <p>GovScape is a collaboration between the University of Washington and Boston University, along with a number of other institutions, and is led by <a href="https://www.bcglee.com/" target="_blank" rel="noopener noreferrer">Ben Lee</a> and <a href="https://kylebd99.github.io/kyle.deeds.github.io/" target="_blank" rel="noopener noreferrer">Kyle Deeds</a>. The full project team can be found below. GovScape currently supports multimodal search over 10+ million PDFs (70+ million PDF pages) within the End of Term Web Archive's 2020 crawl (all renderable PDFs of length 50 pages or fewer). GovScape supports 3 forms of searching over these PDFs:</p>
+        <p>GovScape is a collaboration between the University of Washington and Boston University, along with a number of other institutions, and is led by <a href="https://www.bcglee.com/" target="_blank" rel="noopener noreferrer">Ben Lee</a> and <a href="https://kylebd99.github.io/kyle.deeds.github.io/" target="_blank" rel="noopener noreferrer">Kyle Deeds</a>. The full project team can be found below. GovScape currently supports multimodal search over 70+ million PDFs (1.2 billion PDF pages) from the End of Term Web Archive's 2008, 2012, 2016, 2020 and 2024 crawls. GovScape supports 3 forms of searching over these PDFs:</p>
         <ul>
           <li>
             <strong>"keyword search," or exact text search:</strong> this form of search is canonical keyword search over document text, i.e., basic keyword search.
           </li>
           <li>
-            <strong>"semantic text search," or vectorized natural language text search:</strong> with this form of search, you can define more flexible textual queries such as "budgetary data related to the Iraq war" or "rural healthcare for children," which will return PDF pages ranked based on the relevance of the page's text to your query – even if the exact string is not present. For this search functionality, we leverage embeddings from the <a href="https://huggingface.co/BAAI/bge-base-en-v1.5" target="_blank" rel="noopener noreferrer">BAAI/bge-base-en-v1.5</a> model. Not sure what this means? Give one of the example searches a try!
+            <strong>"semantic text search," or vectorized natural language text search:</strong> with this form of search, you can define more flexible textual queries such as "budgetary data related to the Iraq war" or "rural healthcare for children," which will return PDF pages ranked based on the relevance of the page's text to your query – even if the exact string is not present. For this search functionality, we leverage embeddings from the <a href="https://huggingface.co/Qwen/Qwen3-Embedding-0.6B" target="_blank" rel="noopener noreferrer">Qwen/Qwen3-Embedding-0.6B</a> model. Not sure what this means? Give one of the example searches a try!
           </li>
           <li>
-            <strong>"visual search" over individual PDF pages:</strong> here, you can try queries like "redacted documents," "pie charts," or "aerial photography" – PDF pages are returned based on the relevance of their visual features to the query. For this search functionality, we leverage CLIP embeddings generated using the <a href="https://huggingface.co/openai/clip-vit-base-patch32" target="_blank" rel="noopener noreferrer">openai/clip-vit-base-patch32</a> model.
+            <strong>"visual search" over individual PDF pages:</strong> here, you can try queries like "redacted documents," "pie charts," or "aerial photography" – PDF pages are returned based on the relevance of their visual features to the query. For this search functionality, we leverage SigLIP 2 embeddings generated using the <a href="https://huggingface.co/google/siglip2-base-patch16-224" target="_blank" rel="noopener noreferrer">google/siglip2-base-patch16-224</a> model.
           </li>
         </ul>
         <p>
@@ -30,9 +30,6 @@
         </p>
         <p>
           While <strong>"keyword search"</strong> filters search results based on the presence of the search string, <strong>"semantic text search"</strong> and <strong>"visual search"</strong> only re-ranks search results (all PDFs meeting the criteria in the metadata filters will be returned).
-        </p>
-        <p class="note">
-          In future versions of GovScape, we plan to support searching the PDFs across the End of Term Web Archive, including the 2024 crawl when it is fully uploaded and released.
         </p>
         <p>You can learn more about GovScape in our paper available here: <a href="https://arxiv.org/abs/2511.11010" target="_blank" rel="noopener noreferrer">https://arxiv.org/abs/2511.11010</a>. We also have a brief tutorial video available here: <a href="https://youtu.be/mNda8lVKT1U" target="_blank" rel="noopener noreferrer">https://youtu.be/mNda8lVKT1U</a>.</p>
       </div>
@@ -177,13 +174,6 @@
 
   .faq .content ul {
     padding-left: 1.5rem;
-  }
-
-  .faq .content .note {
-    background: var(--background-color-primary);
-    padding: 1rem;
-    border-radius: 8px;
-    border-left: 4px solid var(--color-primary);
   }
 
   .faq .content a {
