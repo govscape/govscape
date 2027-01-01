@@ -35,8 +35,10 @@ resource "aws_s3_bucket_policy" "site" {
 resource "aws_acm_certificate" "site" {
   provider = aws.us_east_1
 
-  domain_name               = var.site_domains[0]
-  subject_alternative_names = slice(var.site_domains, 1, length(var.site_domains))
+  # Covers every hostname in the zone, so that site_domains can change without
+  # reissuing it, and a name can move here from another distribution.
+  domain_name               = data.aws_route53_zone.main.name
+  subject_alternative_names = ["*.${data.aws_route53_zone.main.name}"]
   validation_method         = "DNS"
 
   lifecycle {
@@ -51,6 +53,8 @@ resource "aws_route53_record" "site_cert_validation" {
       type   = dvo.resource_record_type
       record = dvo.resource_record_value
     }
+    # The wildcard is validated by the same record as the zone's own name.
+    if !startswith(dvo.domain_name, "*.")
   }
 
   zone_id         = data.aws_route53_zone.main.zone_id
@@ -78,9 +82,18 @@ resource "aws_cloudfront_origin_access_control" "site" {
 resource "aws_cloudfront_function" "spa_rewrite" {
   name    = "${local.name}-spa-rewrite"
   runtime = "cloudfront-js-2.0"
-  comment = "Serve index.html for client-side routes"
+  comment = "Redirect www and serve index.html for client-side routes"
   publish = true
   code    = file("${path.module}/functions/spa_rewrite.js")
+}
+
+# Made by hand for the old govscape.net distribution: AWS's managed rules for
+# bad IP addresses, common exploits and known bad inputs.
+data "aws_wafv2_web_acl" "site" {
+  provider = aws.us_east_1
+
+  name  = "CreatedByCloudFront-0f386cee"
+  scope = "CLOUDFRONT"
 }
 
 data "aws_cloudfront_cache_policy" "caching_optimized" {
@@ -103,6 +116,7 @@ resource "aws_cloudfront_distribution" "site" {
   is_ipv6_enabled     = true
   http_version        = "http2and3"
   price_class         = "PriceClass_100"
+  web_acl_id          = data.aws_wafv2_web_acl.site.arn
 
   origin {
     origin_id                = "site"
