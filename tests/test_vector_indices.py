@@ -165,7 +165,7 @@ def test_disk_index_counts_pages(disk_index):
 
 def test_disk_index_search_filtered_limits_candidates(disk_index, monkeypatch):
     index, vectors, _digests = disk_index
-    monkeypatch.setattr(type(index), "MAX_CANDIDATES", 1500)
+    monkeypatch.setattr(type(index), "MAX_CANDIDATES", 5000)
     ks = []
     search = index.index.search
     monkeypatch.setattr(
@@ -176,7 +176,7 @@ def test_disk_index_search_filtered_limits_candidates(disk_index, monkeypatch):
 
     _, found, _ = index.search_filtered(vectors[28], 10, {"PDF00007"})
 
-    assert ks == [1500]
+    assert ks == [5000]
     assert set(found) == {"PDF00007"}
 
 
