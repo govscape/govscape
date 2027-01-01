@@ -16,7 +16,7 @@ browser ──► data.source.coop/govscape/eota-derivative-data/<serving dir>/i
         ──► data.source.coop/govscape/eota-pdf-archive/pdfs                    (PDF downloads)
 ```
 
-The stack starts out serving `next.govscape.net` (see `terraform.tfvars`). The existing govscape.net site was built by hand and is not managed here. See [Cutover](#cutover-to-govscapenet).
+The stack serves `govscape.net`, `www.govscape.net` (redirected to `govscape.net`) and `next.govscape.net` (see `terraform.tfvars`). The old govscape.net site was built by hand and is not managed here. See [Cutover](#cutover-to-govscapenet).
 
 | File | Contents |
 | --- | --- |
