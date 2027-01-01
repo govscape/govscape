@@ -105,7 +105,7 @@ def test_disk_index_search(disk_index):
 
     distances, found, pages = index.search(query, 5)
 
-    # 1,000 of the 6,000 pages are reranked, which the closest are surely among.
+    # 4,000 of the 6,000 pages are reranked, which the closest are surely among.
     nearest = _exact_order(vectors, query, list(range(6000)))[:5]
     assert found == [digests[row] for row in nearest]
     assert pages == [str(row % 4) for row in nearest]
@@ -165,7 +165,7 @@ def test_disk_index_counts_pages(disk_index):
 
 def test_disk_index_search_filtered_limits_candidates(disk_index, monkeypatch):
     index, vectors, _digests = disk_index
-    monkeypatch.setattr(type(index), "MAX_CANDIDATES", 1500)
+    monkeypatch.setattr(type(index), "MAX_CANDIDATES", 5000)
     ks = []
     search = index.index.search
     monkeypatch.setattr(
@@ -176,5 +176,39 @@ def test_disk_index_search_filtered_limits_candidates(disk_index, monkeypatch):
 
     _, found, _ = index.search_filtered(vectors[28], 10, {"PDF00007"})
 
-    assert ks == [1500]
+    assert ks == [5000]
     assert set(found) == {"PDF00007"}
+
+
+def test_disk_index_inner_product_finds_matches_far_from_query(tmp_path, monkeypatch):
+    """As when searching images by text, every vector is far from the query. Half the
+    vectors are noise, which compresses badly; the best matches are in the others."""
+    monkeypatch.setattr(IVFPQDiskIndex, "MIN_CANDIDATES", 100)
+    monkeypatch.setattr(IVFPQDiskIndex, "REFINE_FACTOR", 10)
+    rng = np.random.default_rng(0)
+    centers = rng.normal(size=(20, 64))
+    vectors = rng.normal(size=(6000, 64))
+    vectors[:3000] = centers[np.arange(3000) % 20] + 0.3 * vectors[:3000]
+    # The query is mostly in a direction that no vector has.
+    vectors[:, -1] = 0
+    vectors /= np.linalg.norm(vectors, axis=1, keepdims=True)
+    query = 0.1 * vectors[0]
+    query[-1] = 1
+    digests = [f"PDF{i:05d}" for i in range(len(vectors))]
+    index = IVFPQDiskIndex(
+        tmp_path.as_posix(),
+        nlist=32,
+        m=8,
+        train_size=5000,
+        nprobe=32,
+        use_gpu=False,
+        inner_product=True,
+    )
+    index.add_batch(vectors.astype(np.float32), digests, [0] * len(vectors))
+    index.save_index()
+
+    _, found, _ = index.search(query, 10)
+
+    # The pages around the same center as the first one.
+    assert found[0] == digests[0]
+    assert set(found) <= {digests[row] for row in range(0, 3000, 20)}
