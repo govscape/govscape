@@ -1,5 +1,5 @@
 environment  = "next"
-site_domains = ["next.govscape.net"]
+site_domains = ["govscape.net", "www.govscape.net", "next.govscape.net"]
 
 # Pin to an immutable tag from the publish-app-image workflow (sha-<short sha>);
 # applying a new tag replaces the API instance.

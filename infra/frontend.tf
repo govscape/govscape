@@ -176,6 +176,17 @@ resource "aws_cloudfront_distribution" "site" {
   }
 }
 
+# Adopt the records that pointed at the old site.
+import {
+  to = aws_route53_record.site["govscape.net-A"]
+  id = "${data.aws_route53_zone.main.zone_id}_govscape.net_A"
+}
+
+import {
+  to = aws_route53_record.site["www.govscape.net-A"]
+  id = "${data.aws_route53_zone.main.zone_id}_www.govscape.net_A"
+}
+
 resource "aws_route53_record" "site" {
   for_each = {
     for pair in setproduct(var.site_domains, ["A", "AAAA"]) : "${pair[0]}-${pair[1]}" => {
