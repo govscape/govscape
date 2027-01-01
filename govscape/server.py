@@ -75,7 +75,9 @@ class Server:
             self.visual_index = FAISSIndex(self.data_model.index_img_pg_directory)
         elif self.vector_index_type == "Disk":
             self.text_index = IVFPQDiskIndex(self.data_model.index_directory)
-            self.visual_index = IVFPQDiskIndex(self.data_model.index_img_pg_directory)
+            self.visual_index = IVFPQDiskIndex(
+                self.data_model.index_img_pg_directory, inner_product=True
+            )
         else:
             raise ValueError(f"Unsupported vector index type: {self.vector_index_type}")
         self.text_index.load_index()

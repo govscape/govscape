@@ -462,6 +462,7 @@ class IVFPQDiskIndex(AbstractVectorIndex):
         block_size: int = 20_000_000,
         nprobe: int = 128,
         use_gpu: bool | None = None,
+        inner_product: bool = False,
     ):
         self.index_directory = index_directory
         self.nlist = nlist
@@ -469,6 +470,12 @@ class IVFPQDiskIndex(AbstractVectorIndex):
         self.train_size = train_size or 50 * nlist
         self.block_size = block_size
         self.nprobe = nprobe
+        # Choose clusters and PQ candidates by inner product instead of L2 distance,
+        # which for unit vectors is the same but for the error of their PQ codes.
+        # Codes of badly compressed vectors are shorter, which L2 takes for being
+        # closer. That hides the best matches if all vectors are far from the query,
+        # as images are from text.
+        self.inner_product = inner_product
         self.use_gpu = faiss.get_num_gpus() > 0 if use_gpu is None else use_gpu
         # The saved index, once loaded or saved.
         self.index = None
@@ -706,6 +713,9 @@ class IVFPQDiskIndex(AbstractVectorIndex):
         self.index = faiss.read_index(
             saved, faiss.IO_FLAG_ONDISK_SAME_DIR | faiss.IO_FLAG_READ_ONLY
         )
+        if self.inner_product:
+            self.index.metric_type = faiss.METRIC_INNER_PRODUCT
+            self.index.quantizer.metric_type = faiss.METRIC_INNER_PRODUCT
         self.d, self.ntotal = self.index.d, self.index.ntotal
         shape = (self.ntotal,)
         self.vectors_file = open(self._path(VECTORS_FILE), "rb", buffering=0)  # noqa: SIM115
