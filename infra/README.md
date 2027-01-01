@@ -4,9 +4,10 @@ This directory manages the GovScape website on AWS with [OpenTofu](https://opent
 All data (page images, indices, PDFs) is served from source.coop; AWS only hosts the site and the API.
 
 ```
-viewer ──HTTPS──► CloudFront (site_domains, ACM cert)
+viewer ──HTTPS──► CloudFront (site_domains, ACM cert, WAF)
                     ├─ default  ──► S3 bucket (SvelteKit static build, private via OAC)
-                    │               + spa_rewrite function: extension-less paths → /index.html
+                    │               + spa_rewrite function: extension-less paths → /index.html,
+                    │                 www → bare domain
                     └─ /api/*   ──► Elastic IP public DNS name:8080 (HTTP) ──► EC2 instance
                                      Docker: ghcr.io/govscape/govscape, run_gunicorn
                                      indices synced anonymously from source.coop on start
@@ -90,11 +91,20 @@ The vector indices are served from disk (`--vector_index_type Disk`), so they mu
 
 ## Cutover to govscape.net
 
-Do this once the full serving directory exists and the stack has been checked on next.govscape.net.
+Do this once the full serving directory exists and the stack has been checked on next.govscape.net. The certificate already covers `govscape.net` and `*.govscape.net`, so the names can move between the distributions without a gap.
 
-1. Size the instance for the full data (see above) and apply.
-2. Free the names from the old CloudFront distribution: remove `govscape.net` and `www.govscape.net` from its alternate domain names in the console. A hostname can belong to only one distribution at a time. (Alternatively, move them without a gap using `aws cloudfront associate-alias`, which requires a `_govscape.net` TXT record pointing at the new distribution.)
-3. In `terraform.tfvars`, set `site_domains = ["govscape.net", "www.govscape.net"]`. Add `import` blocks for the existing apex and `www` A/AAAA records, so they are adopted rather than duplicated:
+1. Move both names from the old distribution to this one. CloudFront then sends their requests here, even before DNS changes:
+
+   ```bash
+   target="$(tofu output -raw site_distribution_id)"
+   for domain in govscape.net www.govscape.net; do
+     etag="$(aws cloudfront get-distribution --id "$target" --query ETag --output text)"
+     aws cloudfront update-domain-association --domain "$domain" \
+       --target-resource "DistributionId=$target" --if-match "$etag"
+   done
+   ```
+
+2. In `terraform.tfvars`, set `site_domains = ["govscape.net", "www.govscape.net", "next.govscape.net"]`. Add `import` blocks for the existing apex and `www` A records, so they are adopted rather than duplicated:
 
    ```hcl
    import {
@@ -103,8 +113,6 @@ Do this once the full serving directory exists and the stack has been checked on
    }
    ```
 
-   Run `tofu plan`, check that the old records are updated in place, then `tofu apply`. The ACM certificate is reissued for the new names.
-4. Retire `.github/workflows/deploy-frontend.yml` (it deploys the old site from the `prod-serving` branch).
-5. Check the site, then delete the old stack by hand: the old distribution, the `govscape-frontend-prod` bucket, the old EC2 instance, load balancer and certificates, and the deploy IAM user whose keys are in the `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` repository secrets. Archive and retire `bcgl-public-bucket` once nothing reads from it.
-
-Rolling back before step 5 means reverting `site_domains` and re-adding the aliases to the old distribution.
+   Run `tofu plan`, check that it only changes DNS records, then `tofu apply`.
+3. Check the site. To roll back, run step 1 with the old distribution's ID as `target`, and point the A records back at it. This needs the old stack to still be running.
+4. Once the old stack is no longer needed as a fallback, retire `.github/workflows/deploy-frontend.yml` (it deploys the old site from the `prod-serving` branch) and delete the old stack by hand: the old distribution, the `govscape-frontend-prod` bucket, the old EC2 instance with its Auto Scaling group, load balancer and certificates, and the deploy IAM user whose keys are in the `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` repository secrets. Keep the `CreatedByCloudFront-0f386cee` web ACL and the `govscape.net` certificate validation record, which this stack uses. Archive and retire `bcgl-public-bucket` once nothing reads from it.
