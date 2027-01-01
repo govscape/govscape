@@ -421,13 +421,13 @@ class IVFPQDiskIndex(AbstractVectorIndex):
     everything memory-mapped from disk:
 
     - ivfpq.index, ivfpq.ivfdata: a FAISS IndexIVFPQ whose inverted lists
-      (each vector's PQ code and row id) are read from disk at search time; only
-      the coarse centroids are held in memory.
+      (each vector's PQ code and row id) are read from disk at search time; the
+      coarse centroids are held in memory.
     - vectors.f16: every vector in float16, by row, to rerank PQ candidates
       exactly and to return all of a PDF's page vectors for prefiltering.
     - row_digests.u32, row_pages.u32: each row's PDF (an index into digests.npy)
-      and page number.
-    - digests.npy: the PDF digests, by id.
+      and page number. The PDFs are held in memory.
+    - digests.npy: the PDF digests, by id, held in memory.
     - digest_rows.lmdb: each PDF's rows, by digest (a KVStore).
 
     Building: the first train_size vectors passed to add_batch() are buffered to
@@ -710,23 +710,16 @@ class IVFPQDiskIndex(AbstractVectorIndex):
         shape = (self.ntotal,)
         self.vectors_file = open(self._path(VECTORS_FILE), "rb", buffering=0)  # noqa: SIM115
         os.posix_fadvise(self.vectors_file.fileno(), 0, 0, os.POSIX_FADV_RANDOM)
-        # Rows -> PDFs: each row's PDF (an index into digests) and page.
-        self.row_digests = np.memmap(
-            self._path(ROW_DIGESTS_FILE),
-            dtype=np.uint32,
-            mode="r",
-            shape=shape,
+        # Rows -> PDFs: each row's PDF (an index into digests) and page. The PDFs are
+        # held in memory (about 7 GB for 1.2 billion pages), as search_filtered() looks
+        # up millions of candidates' at random, which takes a minute from disk.
+        self.row_digests = np.fromfile(
+            self._path(ROW_DIGESTS_FILE), dtype=np.uint32, count=self.ntotal
         )
+        self.digests = np.load(self._path("digests.npy"))
         self.row_pages = np.memmap(
             self._path(ROW_PAGES_FILE), dtype=np.uint32, mode="r", shape=shape
         )
-        self.digests = np.load(self._path("digests.npy"), mmap_mode="r")
-        # search_filtered() looks up many candidates' PDFs at random, so have the OS
-        # cache these files (about 7 GB for 1.2 billion pages) up front.
-        for name in (ROW_DIGESTS_FILE, "digests.npy"):
-            with open(self._path(name), "rb", buffering=0) as f:
-                while f.read(1 << 23):
-                    pass
         # Opened on first use, in each server worker.
         self.digest_rows = KVStore(self._path(DIGEST_ROWS_DB))
 

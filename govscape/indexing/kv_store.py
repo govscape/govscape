@@ -34,8 +34,13 @@ class KVStore:
             if path not in _ENVIRONMENTS:
                 os.makedirs(path, exist_ok=True)
                 _ENVIRONMENTS[path] = (
-                    # Every worker's searches read it from many threads.
-                    lmdb.open(path, map_size=self.map_size, max_readers=4096),
+                    # Every worker's searches read it from many threads, at random.
+                    lmdb.open(
+                        path,
+                        map_size=self.map_size,
+                        max_readers=4096,
+                        readahead=False,
+                    ),
                     os.getpid(),
                 )
             self._env, self._env_pid = _ENVIRONMENTS[path]
