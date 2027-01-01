@@ -481,3 +481,20 @@ def test_vector_hybrid_compares_every_page_of_small_filters(
     assert state.strategy == "prefilter"
     assert [name for _, name, _ in rows] == ["doc_5.pdf", "doc_9.pdf"]
     assert (vector_index.search_filtered_calls == []) == compared
+
+
+@pytest.mark.parametrize(
+    ("hybrid_class", "listed"),
+    [(HybridVectorMetadataIndex, True), (HybridKeywordMetadataIndex, False)],
+)
+def test_vector_hybrid_lists_broader_filters(hybrid_class, listed):
+    docs = {f"doc_{i}.pdf" for i in range(0, 1000, 10)}
+    # 300,000 crawls match, for 30 results.
+    metadata_index = ListedMetadataIndex(docs, selectivity=0.1, crawls=3_000_000)
+
+    names, vector_index = _filtered_search(
+        hybrid_class, metadata_index, target_results=3
+    )
+
+    assert names == ["doc_0.pdf", "doc_10.pdf", "doc_20.pdf"]
+    assert bool(vector_index.search_filtered_calls) == listed
